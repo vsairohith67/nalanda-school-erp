@@ -21,6 +21,28 @@ export function stateKey(label: string): string {
 }
 const bound = (value: number) => Math.max(0, Math.min(1000, Math.trunc(value)));
 type UiNode = Record<string, string>;
+// Only source-defined display states escape. Absence of a known label is UNKNOWN,
+// not a successful unlock or a diagnosis of the native vault operation.
+function androidUnlockView(display: readonly UiNode[]) {
+  const readable = display.filter(node => ["android.widget.TextView", "android.widget.Button", "android.view.View"].includes(node.class) && node.editable !== "true");
+  const labels = readable.flatMap(node => [node.text, node["content-desc"]]).filter((value): value is string => typeof value === "string");
+  const busyObserved = labels.includes("Unlocking…");
+  const exactErrors = {
+    VAULT_UNLOCK_CANCELLED: "CANCELLED",
+    APP_UNLOCK_CLEANUP_FAILED: "CLEANUP_FAILED",
+    "Native secret storage is unavailable.": "STORAGE_UNAVAILABLE",
+    "App lock could not finish. Close the app and contact the owner before unlocking again.": "LOCK_FAILED",
+  } as const;
+  type ErrorCategory = typeof exactErrors[keyof typeof exactErrors] | "PIN_REJECTED" | "BACKOFF";
+  const errors = new Set<ErrorCategory>();
+  for (const label of labels) {
+    for (const [message, category] of Object.entries(exactErrors)) if (label === message) errors.add(category);
+    if (/^App PIN was not accepted\. [0-5] attempts remain before a timed lock\.$/.test(label)) errors.add("PIN_REJECTED");
+    if (/^Too many failed attempts\. Try again in (?:0|[1-9][0-9]{0,5}) seconds\.$/.test(label)) errors.add("BACKOFF");
+  }
+  const observedErrorCategory = errors.size > 1 || (busyObserved && errors.size > 0) ? "AMBIGUOUS" : errors.size === 1 ? [...errors][0] : "UNKNOWN";
+  return {busyObserved, observedErrorCategory};
+}
 export function androidState(tree: readonly UiNode[]) {
   const own = tree.filter(n => n.package === "com.nalandaps.erp");
   // Input text/content descriptions can contain credentials, even if they resemble a known label.
@@ -32,7 +54,7 @@ export function androidState(tree: readonly UiNode[]) {
   }));
   const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
   const appUi={nodes:bound(own.length),webViews:bound(own.filter(n=>n.class==="android.webkit.WebView").length),editableFields:bound(own.filter(n=>n.class==="android.widget.EditText").length),focusedEditableFields:bound(own.filter(n=>n.class==="android.widget.EditText"&&n.focused==="true").length)};
-  return {controls, states, appUi, passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
+  return {controls, states, appUi, unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
 }
 
 const processCauses = new Set(["CHILD_STARTUP_FAILED", "CHILD_GROUP_UNRECONCILED", "CHILD_TIMEOUT", "CHILD_CANCELLED", "CHILD_OUTPUT_LIMIT", "CHILD_EXIT_FAILED", "PRIVATE_RETENTION_FAILED"]);

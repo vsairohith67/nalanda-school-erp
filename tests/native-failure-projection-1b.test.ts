@@ -287,13 +287,27 @@ it.each([
  if(["WORKSPACE_MISSING","RECENT_MISSING","QUEUE_MISSING","BANNER_MISSING"].includes(condition)){expect(diagnostic?.negativePredicateObservations).toBeGreaterThan(0);expect(diagnostic?.successfulTrees).toBeGreaterThan(0);expect(diagnostic?.acquisitionFailures).toBe(0);}
 });
 
+// Failure-only finite observations. Markers describe shell entry/exit, not device acceptance.
+function appleControllerDiagnostic(result:{error?:unknown;status:number|null;signal:string|null;stderr:unknown},elapsedMs:number) {
+ const errorCodes=["ETIMEDOUT","ENOENT","EACCES","EPERM","ENOBUFS","ENOMEM","EAGAIN","EINVAL"];
+ const signals=["SIGTERM","SIGKILL","SIGINT","SIGABRT","SIGBREAK"];
+ const markerNames=["SHELL_ENTER","PHONE","TABLET","LOOP_EXIT"];
+ const code=typeof result.error==="object"&&result.error!==null&&"code" in result.error&&typeof result.error.code==="string"?result.error.code:null;
+ const lines=(typeof result.stderr==="string"?result.stderr:"").split(/\r?\n/).filter(line=>line.startsWith("NATIVE_TEST_CONTROLLER:"));
+ const markers=lines.map(line=>markerNames.indexOf(line.slice("NATIVE_TEST_CONTROLLER:".length)));
+ const valid=markers.length<=4&&markers.every((value,index)=>value>=0&&(index===0?value===0:value>markers[index-1])&&(value!==2||markers[index-1]===1));
+ const finite=(value:number,max:number)=>Number.isSafeInteger(value)&&value>=0&&value<=max?value:null;
+ return {errorCode:result.error!==undefined?(code!==null&&errorCodes.includes(code)?code:"UNKNOWN"):null,status:result.status===null?null:finite(result.status,4294967295),signal:result.signal===null?null:signals.includes(result.signal)?result.signal:"UNKNOWN",elapsedMs:finite(elapsedMs,1_000_000_000),markerProtocol:!markers.length?"UNAVAILABLE":valid?"OBSERVED":"INVALID",knownMarkerCount:Math.min(1000,markers.filter(value=>value>=0).length),shellEntered:valid&&markers.includes(0),phoneEntered:valid&&markers.includes(1),tabletEntered:valid&&markers.includes(2),shellExitObserved:valid&&markers.includes(3)};
+}
+
 it.each([[0,0,0],[1,0,1],[0,1,1],[1,1,1]])("executes both independent Apple targets and preserves aggregate exit (%i,%i)", (phone,tablet,expected)=>{
  const bash=process.platform==="win32"?"C:\\Program Files\\Git\\bin\\bash.exe":"/bin/bash";expect(existsSync(bash)).toBe(true);
  const workflow=readFileSync(".github/workflows/cross-platform-apps.yml","utf8");const loop=workflow.match(/          native_status=0\r?\n[\s\S]*?          exit "\$native_status"/)?.[0];expect(loop).toBeTruthy();
  const target=path.join(root,`apple-loop-${phone}-${tablet}`);mkdirSync(path.join(target,"tmp/platform-review"),{recursive:true});
- const fake=`set -euo pipefail\nAPP_PATH=source-only.app\nAPP_SHA=source-only\nRUNNER_TEMP=source-only\nnode() {\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n printf '%s\\n' "$kind" >> attempts\n printf '{"sourceOnly":true}\\n'\n if [[ "$kind" == "phone" ]]; then return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then return ${tablet}; fi\n return 99\n}\n`;
- const result=spawnSync(bash,["--noprofile","--norc","-c",fake+loop],{cwd:target,encoding:"utf8",timeout:5000,windowsHide:true});
- expect(result.error).toBeUndefined();expect(result.status).toBe(expected);expect(readFileSync(path.join(target,"attempts"),"utf8").trim().split(/\r?\n/)).toEqual(["phone","tablet"]);expect(result.stdout.trim().split(/\r?\n/)).toHaveLength(2);
+ const fake=`set -euo pipefail\nprintf '%s\\n' 'NATIVE_TEST_CONTROLLER:SHELL_ENTER' >&2\ntrap 'printf "%s\\n" "NATIVE_TEST_CONTROLLER:LOOP_EXIT" >&2' EXIT\nAPP_PATH=source-only.app\nAPP_SHA=source-only\nRUNNER_TEMP=source-only\nnode() {\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n if [[ "$kind" == "phone" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:PHONE' >&2; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:TABLET' >&2; fi\n printf '%s\\n' "$kind" >> attempts\n printf '{"sourceOnly":true}\\n'\n if [[ "$kind" == "phone" ]]; then return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then return ${tablet}; fi\n return 99\n}\n`;
+ const started=performance.now();const result=spawnSync(bash,["--noprofile","--norc","-c",fake+loop],{cwd:target,encoding:"utf8",timeout:5000,windowsHide:true});
+ const diagnostic=JSON.stringify(appleControllerDiagnostic(result,Math.round(performance.now()-started)));
+ expect(result.error===undefined,diagnostic).toBe(true);expect(result.status,diagnostic).toBe(expected);expect(readFileSync(path.join(target,"attempts"),"utf8").trim().split(/\r?\n/),diagnostic).toEqual(["phone","tablet"]);expect(result.stdout.trim().split(/\r?\n/).length,diagnostic).toBe(2);
 });
 
 it("drops unknown process/identity/version fields and arbitrary signal/version strings",()=>{
@@ -468,4 +482,93 @@ it.each([
  const failure=await installReadyAndroid(a,`sdkVersion:'24'\n${rows}\n`,"owned-debug.apk",setup).then(()=>{throw Error("unexpected-source-success");},error=>a.failure(error));
  expect(failure).toMatchObject({predicate:"SETUP_PACKAGE_COMPATIBILITY",cause:"ANDROID_PACKAGE_ABI_SCOPE_REFUSED"});
  expect(calls.some(c=>c.includes("pm ")||c.startsWith("install "))).toBe(false);expect(setup.installAttempts).toBe(0);excluded({failure,setup});
+});
+
+// NPS5A source-only discrimination of the observed C workspace-wait failure.
+it.each([
+ ["Unlocking…",true,"UNKNOWN"],
+ ["App PIN was not accepted. 4 attempts remain before a timed lock.",false,"PIN_REJECTED"],
+ ["Too many failed attempts. Try again in 30 seconds.",false,"BACKOFF"],
+ ["VAULT_UNLOCK_CANCELLED",false,"CANCELLED"],
+ ["APP_UNLOCK_CLEANUP_FAILED",false,"CLEANUP_FAILED"],
+ ["Native secret storage is unavailable.",false,"STORAGE_UNAVAILABLE"],
+ ["App lock could not finish. Close the app and contact the owner before unlocking again.",false,"LOCK_FAILED"],
+] as const)("projects only the known unlock display category: %s",(message,busyObserved,observedErrorCategory)=>{
+ const actual=androidState([row("Welcome back"),row(message)]);
+ expect(actual.unlockView).toEqual({busyObserved,observedErrorCategory});expect(actual.states.LOCKED).toBe(true);excluded(actual);
+});
+it.each(["FOREIGN","EDITABLE","EDITABLE_FLAG","EDITABLE_OTHER_CLASS","UNRECOGNIZED_CLASS","PASSWORD","UNKNOWN_SUFFIX","UNKNOWN_PREFIX","INVALID_COUNT"] as const)("does not admit private or unverified unlock labels: %s",condition=>{
+ const exact="APP_UNLOCK_CLEANUP_FAILED";
+ const node=condition==="FOREIGN"?row(exact,{package:"foreign.app"}):condition==="EDITABLE"?row(exact,{class:"android.widget.EditText"}):condition==="EDITABLE_FLAG"?row(exact,{editable:"true"}):condition==="EDITABLE_OTHER_CLASS"?row(exact,{class:"android.widget.AutoCompleteTextView"}):condition==="UNRECOGNIZED_CLASS"?row(exact,{class:secret}):condition==="PASSWORD"?row("Unlocking…",{password:"true"}):condition==="UNKNOWN_SUFFIX"?row(`${exact}: ${secret} ${hostPath}`):condition==="UNKNOWN_PREFIX"?row(`${pin} Unlocking…`):row("App PIN was not accepted. 6 attempts remain before a timed lock.");
+ const actual=androidState([node,row(secret),row(pin)]);expect(actual.unlockView).toEqual({busyObserved:false,observedErrorCategory:"UNKNOWN"});excluded(actual);
+});
+it("keeps contradictory unlock display evidence ambiguous and deduplicates equal categories",()=>{
+ expect(androidState([row("Unlocking…"),row("VAULT_UNLOCK_CANCELLED")]).unlockView).toEqual({busyObserved:true,observedErrorCategory:"AMBIGUOUS"});
+ expect(androidState([row("VAULT_UNLOCK_CANCELLED"),row("APP_UNLOCK_CLEANUP_FAILED")]).unlockView.observedErrorCategory).toBe("AMBIGUOUS");
+ expect(androidState([row("VAULT_UNLOCK_CANCELLED",{"content-desc":"VAULT_UNLOCK_CANCELLED"})]).unlockView.observedErrorCategory).toBe("CANCELLED");
+});
+it("retains the actual C wait predicate while discriminating a synthetic pending unlock",async()=>{
+ vi.useFakeTimers();const a=new Android("source-only-adb","emulator-5580",root);a.beginScenario();
+ a.run=async args=>args.includes("cat")?`<hierarchy><node package="${appId}" text="Welcome back"/><node package="${appId}" class="android.widget.TextView" text="Unlocking…"/><node package="${appId}" class="android.widget.EditText" password="true" text="${pin}"/></hierarchy>`:"";
+ const pending=a.text("Workspace").then(()=>{throw Error("unexpected-source-success");},error=>a.failure(error));await vi.runAllTimersAsync();const actual=await pending;
+ expect(actual.predicate).toBe("STATE_WORKSPACE_WAIT");expect(actual.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(actual.state?.unlockView).toEqual({busyObserved:true,observedErrorCategory:"UNKNOWN"});expect(actual.waitObservation?.completed).toBe(false);excluded(actual);
+});
+
+// SOURCE_WIRING_MODEL_ONLY: bind the declared copy producers to the existing
+// independently consumed public input catalog. This is not an Xcode build.
+function validateCopiedAppProducer(project:string) {
+ const phase=project.split(/\r?\n/).find(line=>line.includes("isa = PBXShellScriptBuildPhase;"));assert(phase,"COPY_PHASE_MISSING");
+ const list=(key:string)=>{const match=new RegExp(`${key} = \\((.*?)\\);`).exec(phase);assert(match,"COPY_PATH_LIST_MISSING");const values:unknown=JSON.parse(`[${match[1]}]`);assert(Array.isArray(values)&&values.every(value=>typeof value==="string"),"COPY_PATH_LIST_INVALID");return values as string[];};
+ const workspace=path.resolve(root,"source-model"),derived=path.join(workspace,"derived"),sourceApp=path.join(workspace,"source-app","Nalanda School.app"),products=path.join(derived,"Build/Products/Debug-iphonesimulator");
+ const expand=(value:string)=>{const expanded=value.replaceAll("$(NALANDA_SIM_APP)",sourceApp).replaceAll("$(TARGET_BUILD_DIR)",products).replaceAll("$(FULL_PRODUCT_NAME)","Nalanda School.app");assert(!expanded.includes("$("),"COPY_UNBOUND_PATH");return path.resolve(expanded);};
+ const inputs=list("inputPaths").map(expand),outputs=list("outputPaths").map(expand);
+ const required=appleInputBindings(workspace,derived,project).filter(binding=>binding.identity!=="SWIFT_SOURCE").map(binding=>binding.absolutePath);
+ const expectedInputs=required.map(value=>path.join(sourceApp,path.basename(value)));
+ assert.equal(new Set(inputs).size,inputs.length,"COPY_DUPLICATE_INPUT");assert.equal(new Set(outputs).size,outputs.length,"COPY_DUPLICATE_OUTPUT");
+ assert.deepEqual([...inputs].sort(),expectedInputs.sort(),"COPY_REQUIRED_INPUT_NOT_BOUND");assert.deepEqual([...outputs].sort(),required.sort(),"COPY_REQUIRED_OUTPUT_NOT_BOUND");
+ return {requiredOutputs:outputs.length};
+}
+it("binds both real copied-app consumer inputs to exact declared script producers",()=>{
+ const project=readFileSync(path.join(process.cwd(),appleProjectSource),"utf8");expect(validateCopiedAppProducer(project)).toEqual({requiredOutputs:2});
+});
+it.each(["UNDECLARED","MISSING_PLIST","MISSING_EXECUTABLE","DUPLICATE_OUTPUT","FOREIGN_OUTPUT","UNBOUND_OUTPUT","MISSING_INPUT"] as const)("rejects a broken copied-app producer dependency: %s",condition=>{
+ let project=readFileSync(path.join(process.cwd(),appleProjectSource),"utf8");
+ if(condition==="UNDECLARED")project=project.replace(/outputPaths = \(.*?\);/,"outputPaths = ();");
+ else if(condition==="MISSING_PLIST")project=project.replace('"$(TARGET_BUILD_DIR)/$(FULL_PRODUCT_NAME)/Info.plist", ',"");
+ else if(condition==="MISSING_EXECUTABLE")project=project.replace(', "$(TARGET_BUILD_DIR)/$(FULL_PRODUCT_NAME)/Nalanda School"',"");
+ else if(condition==="DUPLICATE_OUTPUT")project=project.replace('outputPaths = (','outputPaths = ("$(TARGET_BUILD_DIR)/$(FULL_PRODUCT_NAME)/Info.plist", ');
+ else if(condition==="FOREIGN_OUTPUT")project=project.replace('"$(TARGET_BUILD_DIR)/$(FULL_PRODUCT_NAME)/Info.plist"','"$(TARGET_BUILD_DIR)/../foreign/Info.plist"');
+ else if(condition==="UNBOUND_OUTPUT")project=project.replace('"$(TARGET_BUILD_DIR)/$(FULL_PRODUCT_NAME)/Info.plist"','"$(UNKNOWN_ROOT)/Info.plist"');
+ else project=project.replace('"$(NALANDA_SIM_APP)/Info.plist", ',"");
+ expect(project).not.toBe(readFileSync(path.join(process.cwd(),appleProjectSource),"utf8"));expect(()=>validateCopiedAppProducer(project)).toThrow();
+});
+
+it("accepts the known busy label in a noneditable app button description only",()=>{
+ const actual=androidState([row("",{class:"android.widget.Button","content-desc":"Unlocking…"})]);expect(actual.unlockView).toEqual({busyObserved:true,observedErrorCategory:"UNKNOWN"});excluded(actual);
+});
+
+it.each([
+ {label:"BEFORE_SHELL",stderr:"",entered:false,phone:false,tablet:false},
+ {label:"BEFORE_PHONE",stderr:"NATIVE_TEST_CONTROLLER:SHELL_ENTER\n",entered:true,phone:false,tablet:false},
+ {label:"DURING_PHONE",stderr:"NATIVE_TEST_CONTROLLER:SHELL_ENTER\nNATIVE_TEST_CONTROLLER:PHONE\n",entered:true,phone:true,tablet:false},
+ {label:"DURING_TABLET",stderr:"NATIVE_TEST_CONTROLLER:SHELL_ENTER\nNATIVE_TEST_CONTROLLER:PHONE\nNATIVE_TEST_CONTROLLER:TABLET\n",entered:true,phone:true,tablet:true},
+])("localizes a synthetic controller timeout without diagnosing its underlying cause: $label",({stderr,entered,phone,tablet})=>{
+ const actual=appleControllerDiagnostic({error:{code:"ETIMEDOUT"},status:null,signal:"SIGTERM",stderr},5010);
+ expect(actual).toMatchObject({errorCode:"ETIMEDOUT",status:null,signal:"SIGTERM",elapsedMs:5010,shellEntered:entered,phoneEntered:phone,tabletEntered:tablet,shellExitObserved:false});excluded(actual);
+});
+it.each(["UNKNOWN","DUPLICATE","REVERSED","MISSING_ENTRY","PRIVATE_SUFFIX"] as const)("refuses an invalid controller marker protocol without exposing text: %s",condition=>{
+ const marker=(name:string)=>`NATIVE_TEST_CONTROLLER:${name}\n`;
+ const stderr=condition==="UNKNOWN"?marker(secret):condition==="DUPLICATE"?marker("SHELL_ENTER").repeat(2):condition==="REVERSED"?marker("SHELL_ENTER")+marker("TABLET")+marker("PHONE"):condition==="MISSING_ENTRY"?marker("PHONE"):marker(`SHELL_ENTER ${pin} ${hostPath}`);
+ const actual=appleControllerDiagnostic({error:{code:secret},status:-1,signal:secret,stderr},NaN);
+ expect(actual).toMatchObject({errorCode:"UNKNOWN",status:null,signal:"UNKNOWN",elapsedMs:null,markerProtocol:"INVALID",shellEntered:false,phoneEntered:false,tabletEntered:false,shellExitObserved:false});excluded(actual);
+});
+it("records shell exit separately from missing target completion and discards unmarked private streams",()=>{
+ const stderr=`${secret} ${pin} ${hostPath}\nNATIVE_TEST_CONTROLLER:SHELL_ENTER\nNATIVE_TEST_CONTROLLER:LOOP_EXIT\n`;
+ const actual=appleControllerDiagnostic({status:7,signal:null,stderr},19);expect(actual).toMatchObject({errorCode:null,status:7,markerProtocol:"OBSERVED",knownMarkerCount:2,shellEntered:true,phoneEntered:false,tabletEntered:false,shellExitObserved:true});excluded(actual);
+});
+
+it("handles unavailable controller capture and nonstandard error objects without leaking or throwing",()=>{
+ for(const error of [new Error(secret),{code:pin,path:hostPath,spawnargs:[secret]},null]){
+  const actual=appleControllerDiagnostic({error,status:null,signal:null,stderr:null},5000);expect(actual).toMatchObject({errorCode:"UNKNOWN",markerProtocol:"UNAVAILABLE",knownMarkerCount:0,shellEntered:false});excluded(actual);
+ }
 });
