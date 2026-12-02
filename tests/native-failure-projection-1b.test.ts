@@ -492,11 +492,36 @@ it.each([
  ["VAULT_UNLOCK_CANCELLED",false,"CANCELLED"],
  ["APP_UNLOCK_CLEANUP_FAILED",false,"CLEANUP_FAILED"],
  ["Native secret storage is unavailable.",false,"STORAGE_UNAVAILABLE"],
+ ["Unlock failed.",false,"UNLOCK_FAILED_GENERIC"],
+ ["Encrypted workspace key is unavailable.",false,"WORKSPACE_KEY_UNAVAILABLE"],
  ["App lock could not finish. Close the app and contact the owner before unlocking again.",false,"LOCK_FAILED"],
 ] as const)("projects only the known unlock display category: %s",(message,busyObserved,observedErrorCategory)=>{
  const actual=androidState([row("Welcome back"),row(message)]);
  expect(actual.unlockView).toEqual({busyObserved,observedErrorCategory});expect(actual.states.LOCKED).toBe(true);excluded(actual);
 });
+it.each([
+ ["Unlock failed.","UNLOCK_FAILED_GENERIC"],
+ ["Encrypted workspace key is unavailable.","WORKSPACE_KEY_UNAVAILABLE"],
+] as const)("projects the fixed unlock failure in a noneditable app description: %s",(message,category)=>{
+ const actual=androidState([row("Welcome back"),row("",{class:"android.view.View","content-desc":message})]);
+ expect(actual.unlockView).toEqual({busyObserved:false,observedErrorCategory:category});excluded(actual);
+});
+it.each((["Unlock failed.","Encrypted workspace key is unavailable."] as const).flatMap(message=>
+ (["FOREIGN","EDITABLE","EDITABLE_FLAG","EDITABLE_OTHER_CLASS","UNRECOGNIZED_CLASS","PASSWORD","UNKNOWN_PREFIX","UNKNOWN_SUFFIX"] as const).map(condition=>({message,condition})),
+))("does not classify an untrusted new unlock label: $condition / $message",({message,condition})=>{
+ const node=condition==="FOREIGN"?row(message,{package:"foreign.app"}):condition==="EDITABLE"?row(message,{class:"android.widget.EditText"}):condition==="EDITABLE_FLAG"?row(message,{editable:"true"}):condition==="EDITABLE_OTHER_CLASS"?row(message,{class:"android.widget.AutoCompleteTextView"}):condition==="UNRECOGNIZED_CLASS"?row(message,{class:secret}):condition==="PASSWORD"?row(message,{password:"true"}):condition==="UNKNOWN_PREFIX"?row(secret+" "+message):row(message+" "+hostPath);
+ const actual=androidState([row("Welcome back"),node,row(secret),row(pin)]);
+ expect(actual.unlockView).toEqual({busyObserved:false,observedErrorCategory:"UNKNOWN"});excluded(actual);
+});
+it("keeps always-visible PIN help and arbitrary private unlock failures unknown",()=>{
+ const actual=androidState([row("Welcome back"),row("Use an 8–12 digit app PIN."),row(secret+" "+hostPath),row(pin)]);
+ expect(actual.unlockView).toEqual({busyObserved:false,observedErrorCategory:"UNKNOWN"});excluded(actual);
+});
+it("keeps contradictory fixed unlock failure categories ambiguous",()=>{
+ const actual=androidState([row("Unlock failed."),row("Encrypted workspace key is unavailable.")]);
+ expect(actual.unlockView).toEqual({busyObserved:false,observedErrorCategory:"AMBIGUOUS"});excluded(actual);
+});
+
 it.each(["FOREIGN","EDITABLE","EDITABLE_FLAG","EDITABLE_OTHER_CLASS","UNRECOGNIZED_CLASS","PASSWORD","UNKNOWN_SUFFIX","UNKNOWN_PREFIX","INVALID_COUNT"] as const)("does not admit private or unverified unlock labels: %s",condition=>{
  const exact="APP_UNLOCK_CLEANUP_FAILED";
  const node=condition==="FOREIGN"?row(exact,{package:"foreign.app"}):condition==="EDITABLE"?row(exact,{class:"android.widget.EditText"}):condition==="EDITABLE_FLAG"?row(exact,{editable:"true"}):condition==="EDITABLE_OTHER_CLASS"?row(exact,{class:"android.widget.AutoCompleteTextView"}):condition==="UNRECOGNIZED_CLASS"?row(exact,{class:secret}):condition==="PASSWORD"?row("Unlocking…",{password:"true"}):condition==="UNKNOWN_SUFFIX"?row(`${exact}: ${secret} ${hostPath}`):condition==="UNKNOWN_PREFIX"?row(`${pin} Unlocking…`):row("App PIN was not accepted. 6 attempts remain before a timed lock.");

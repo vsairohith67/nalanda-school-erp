@@ -50,6 +50,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 120
     env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
       DATABASE_PROVIDER: sqlite
       DATABASE_URL: file:../tmp/release-ci/synthetic.db
       BACKUP_DIRECTORY: tmp/release-ci/backups
@@ -121,8 +122,23 @@ jobs:
           pnpm git:safety-check
       - name: Affected security and rollout foundations
         run: pnpm security:resilience:acceptance && pnpm qa:synthetic-pilot && pnpm qa:onboarding-preparation && pnpm qa:product-experience
+      - name: Install and verify the existing Rust 1.97.1 compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain installation failed' }
+          $rustcIdentity = (& rustc -vV) -join "`n"
+          $rustcStatus = $LASTEXITCODE
+          Write-Output $rustcIdentity
+          if ($rustcStatus -ne 0) { throw 'Pinned rustc identity command failed' }
+          $cargoIdentity = (& cargo -vV) -join "`n"
+          $cargoStatus = $LASTEXITCODE
+          Write-Output $cargoIdentity
+          if ($cargoStatus -ne 0) { throw 'Pinned cargo identity command failed' }
+          if ($rustcIdentity -notmatch '(?m)^release: 1\.97\.1\r?$' -or $cargoIdentity -notmatch '(?m)^release: 1\.97\.1\r?$') { throw 'Pinned Rust compiler identity mismatch' }
       - name: Shared native and browser-platform contracts
-        run: pnpm test:cross-platform && pnpm app:typecheck && pnpm app:build:web && pnpm app:rust:test
+        run: pnpm test:cross-platform && pnpm app:typecheck && pnpm app:build:web && pnpm app:rust:test --locked
       - name: Prepare bounded service metadata
         id: service_trace_prepare
         run: pnpm exec tsx scripts/qa-recovery-service-traces.ts prepare

@@ -31,6 +31,8 @@ function androidUnlockView(display: readonly UiNode[]) {
     VAULT_UNLOCK_CANCELLED: "CANCELLED",
     APP_UNLOCK_CLEANUP_FAILED: "CLEANUP_FAILED",
     "Native secret storage is unavailable.": "STORAGE_UNAVAILABLE",
+    "Unlock failed.": "UNLOCK_FAILED_GENERIC",
+    "Encrypted workspace key is unavailable.": "WORKSPACE_KEY_UNAVAILABLE",
     "App lock could not finish. Close the app and contact the owner before unlocking again.": "LOCK_FAILED",
   } as const;
   type ErrorCategory = typeof exactErrors[keyof typeof exactErrors] | "PIN_REJECTED" | "BACKOFF";
