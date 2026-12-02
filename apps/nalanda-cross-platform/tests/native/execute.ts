@@ -1,3 +1,4 @@
+import { AndroidHintReader, buildHintReader } from "./android-hint-reader";
 import assert from "node:assert/strict";
 import { createHash, randomInt } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, readdirSync } from "node:fs";
@@ -28,7 +29,7 @@ export function options(args: string[]) {
 function inside(child: string, root: string) { const r = path.relative(root, child); return r !== "" && !r.startsWith("..") && !path.isAbsolute(r); }
 function file(value: string) { assert(value && path.isAbsolute(value) && !lstatSync(value).isSymbolicLink() && lstatSync(value).isFile(), "NATIVE_TOOL_OR_PACKAGE_INVALID"); return realpathSync(value); }
 
-const processStages = new Set(["tool-version","package-metadata","android-install","android-uninstall","android-ui-command","ios-package-metadata","ios-architecture","xcode-version","ios-sdk-version","ios-inventory","ios-device-query-support","ios-create-owned-target","ios-created-readback","ios-boot","ios-boot-readiness","ios-target-readback","ios-theme-read","ios-theme","ios-theme-readback","ios-build-ui-runner","ios-real-ui-journey","ios-dark-theme-read","ios-dark-theme","ios-dark-theme-readback","ios-dark-locked-layout","ios-final-locked-launch","ios-final-capture","ios-cleanup-ownership-readback","ios-owned-shutdown","ios-shutdown-readback","ios-owned-delete","ios-cleanup-readback"]);
+const processStages = new Set(["android-helper-javac","android-helper-dex","android-helper-manifest","android-helper-package","android-helper-align","android-helper-keygen","android-helper-sign","android-helper-verify","android-helper-metadata","android-helper-install","android-helper-uninstall","tool-version","package-metadata","android-install","android-uninstall","android-ui-command","ios-package-metadata","ios-architecture","xcode-version","ios-sdk-version","ios-inventory","ios-device-query-support","ios-create-owned-target","ios-created-readback","ios-boot","ios-boot-readiness","ios-target-readback","ios-theme-read","ios-theme","ios-theme-readback","ios-build-ui-runner","ios-real-ui-journey","ios-dark-theme-read","ios-dark-theme","ios-dark-theme-readback","ios-dark-locked-layout","ios-final-locked-launch","ios-final-capture","ios-cleanup-ownership-readback","ios-owned-shutdown","ios-shutdown-readback","ios-owned-delete","ios-cleanup-readback"]);
 export function androidSetupEvidence() {
   return {transport:false,emulator:false,ownedAvd:false,bootCompleted:false,api:null as number|null,abi:null as "x86_64"|"x86"|"arm64-v8a"|"armeabi-v7a"|"UNKNOWN"|null,minimumApi:null as number|null,packageAbis:[] as Array<"x86_64"|"x86"|"arm64-v8a"|"armeabi-v7a"|"UNKNOWN">,packageCompatible:false,packageManagerResponsive:false,sandboxAbsent:false,installAttempts:0,installed:false};
 }
@@ -234,6 +235,7 @@ export async function main(args: string[]) {
     const a = new Android(tool, o["--serial"], workspace, observations.observe);
     const packageBytes=lstatSync(packagePath).size;assert(Number.isSafeInteger(packageBytes) && packageBytes>0,"ANDROID_PACKAGE_SIZE_INVALID");
     const setup=androidSetup=androidSetupEvidence();
+    let hintReader:AndroidHintReader|null=null;
     const results: unknown[] = []; let cleanup = "NOT_EXECUTED", success = false;
     let terminal:ReturnType<Android["failure"]>|null=null,cleanupFailure:object|null=null;
     const record = async (scenario: string, action: () => Promise<void>) => {
@@ -249,16 +251,23 @@ export async function main(args: string[]) {
     const started = new Date().toISOString();
     try {
       await installReadyAndroid(a,metadata,packagePath,setup);targetEffectsStarted=true;
+      activeOperation="ANDROID_HINT_READER_BUILD";
+      const helperArtifact=await buildHintReader(metadataTool,metadata,workspace,output,observations.observe);
+      hintReader=new AndroidHintReader((args,stage,rejectStderr)=>a.run(args,stage,rejectStderr),()=>!observations.unreconciled(),helperArtifact);
+      activeOperation="ANDROID_HINT_READER_INSTALL";await hintReader.install();
+      a.captureTreeUsing(()=>hintReader!.capture());
       await journey(a, String(randomInt(10_000_000,99_999_999)), record);
       success = true;
     } catch(error) {if(!terminal)terminal=a.failure(error);throw error;
     } finally {
       const originalProcessFailure=observations.failure();
-      if(observations.unreconciled()){cleanup="UNRECONCILED";cleanupFailure={cause:"CHILD_GROUP_UNRECONCILED",operations:"NOT_EXECUTED_WITH_UNSETTLED_CHILD_GROUP"};}
+      let helperCleanupFailed=false;
+      if(hintReader)try{await hintReader.cleanup();}catch{helperCleanupFailed=true;}
+      if(observations.unreconciled() || helperCleanupFailed){cleanup="UNRECONCILED";cleanupFailure={cause:helperCleanupFailed?"ANDROID_HINT_READER_CLEANUP_UNRECONCILED":"CHILD_GROUP_UNRECONCILED",operations:"NOT_EXECUTED_WITH_UNSETTLED_OWNED_WORK",lastProcess:observations.latest()};}
       else if(setup.installAttempts===1) try { if((await a.run(["shell","pm","list","packages",appId])).includes(`package:${appId}`)) { await a.run(["shell","am","force-stop",appId]); const uninstall=await a.run(["uninstall",appId]); assert(uninstall.includes("Success")); } assert(!(await a.run(["shell","pm","list","packages",appId])).includes(`package:${appId}`)); await a.run(["shell","rm","-f","/sdcard/nalanda-native-1b.xml"]); cleanup="VERIFIED"; } catch(error) {cleanup="UNRECONCILED";cleanupFailure={cause:androidCause(error),lastProcess:observations.latest()};}
       // Same exclusive/private writer convention as the existing connected host.
       const retention=retainNativeEvidence(output,{source,tree:sourceTree,platform,profile:"NO_REMOTE_SERVER_CONFIGURED",packageHash,target:o["--serial"],tools:{toolSha256:hash(tool),metadataToolSha256:hash(metadataTool),toolVersion},started,ended:new Date().toISOString(),exit:success&&cleanup==="VERIFIED"?0:1,assertions:results,terminal,cleanup,cleanupFailure,authenticated:false,physical:false},success,cleanup);
-      emit({platform,...retention,identity:identity(packageHash),versions:nativeVersions(toolVersion),packageBytes,setup,installation:observations.installation(),scenarios:results,cleanup,cleanupFailure,settingsRestoration:a.settingsRestoration(),failure:success?null:terminal??originalProcessFailure,observedChildFailure:originalProcessFailure?{...originalProcessFailure,relationship:success?"RECOVERED_DURING_SUCCESSFUL_JOURNEY":"OBSERVED_SEPARATELY_FROM_TERMINAL_PREDICATE"}:null,authenticated:false,physical:false});
+      emit({platform,...retention,identity:identity(packageHash),versions:nativeVersions(toolVersion),packageBytes,setup,hintReader:hintReader?.state??null,installation:observations.installation(),scenarios:results,cleanup,cleanupFailure,settingsRestoration:a.settingsRestoration(),failure:success?null:terminal??originalProcessFailure,observedChildFailure:originalProcessFailure?{...originalProcessFailure,relationship:success?"RECOVERED_DURING_SUCCESSFUL_JOURNEY":"OBSERVED_SEPARATELY_FROM_TERMINAL_PREDICATE"}:null,authenticated:false,physical:false});
       assert(retention.evidenceRetention==="LOCAL_PRIVATE","NATIVE_PRIVATE_OUTPUT_WRITE_FAILED");
     }
     assert(success && cleanup === "VERIFIED", "NATIVE_EXECUTION_OR_CLEANUP_FAILED");

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { HelperStage } from "./android-hint-reader";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
 import { androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
@@ -43,6 +44,8 @@ export class Android {
   private waitObservation:WaitObservation|null=null;
   private lastChild:ReturnType<typeof processMetadata>|null=null;
   private lastChildCause:string|null=null;
+  private treeCapture:(()=>Promise<string>)|null=null;
+  private hintCaptureFailed=false;
   private scenarioStarted=Date.now();
   private context:string[]=[];
   private unsettled=false;
@@ -72,19 +75,28 @@ export class Android {
     finally {this.context.pop();}
   }
   check<T>(predicate:NamedPredicate,action:()=>T|Promise<T>){return this.step(predicate,action);}
-  private fatal(error:unknown) {return ["PRIVATE_RETENTION_FAILED","CHILD_GROUP_UNRECONCILED"].includes(error instanceof AndroidFailure?error.diagnostic.cause:androidCause(error));}
+  private fatal(error:unknown) {return this.hintCaptureFailed || ["PRIVATE_RETENTION_FAILED","CHILD_GROUP_UNRECONCILED"].includes(error instanceof AndroidFailure?error.diagnostic.cause:androidCause(error));}
+  captureTreeUsing(capture:()=>Promise<string>) {assert(this.treeCapture===null && this.successfulTrees===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");this.treeCapture=capture;}
   constructor(readonly adb: string, readonly serial: string, readonly workspace: string, readonly observer?: ProducerProcessObserver) {
     assert(/^emulator-\d{4,5}$/.test(serial), "ANDROID_DISPOSABLE_EMULATOR_REQUIRED");
   }
-  run(args: string[]) {
-    const stage = args[0] === "install" ? "android-install" : args[0] === "uninstall" ? "android-uninstall" : "android-ui-command";
-    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: 30_000 }, this.workspace, undefined, r=>{this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
+  run(args: string[], helperStage?:HelperStage, rejectStderr=false) {
+    let stderrBytes=0;
+    const stage = helperStage ?? (args[0] === "install" ? "android-install" : args[0] === "uninstall" ? "android-uninstall" : "android-ui-command");
+    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: 30_000 }, this.workspace, undefined, r=>{stderrBytes=r.stderr.length;this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).then(stdout=>{assert(!rejectStderr || stderrBytes===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");return stdout;}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
   }
   async tree() {
     return this.step("UI_TREE",async()=>{
-      await this.step("UI_TREE_REMOVE",()=>this.run(["shell", "rm", "-f", "/sdcard/nalanda-native-1b.xml"]));
-      await this.step("UI_TREE_DUMP",()=>this.run(["shell", "uiautomator", "dump", "/sdcard/nalanda-native-1b.xml"]));
-      const xml=await this.step("UI_TREE_READ",()=>this.run(["shell", "cat", "/sdcard/nalanda-native-1b.xml"]));
+      let xml:string;
+      if(this.treeCapture) {
+        xml=await this.step("UI_TREE_NATIVE_HINT_CAPTURE",async()=>{try{return await this.treeCapture!();}catch(error){this.hintCaptureFailed=true;throw error;}});
+      } else {
+        // Legacy transport remains available to existing source-only fixtures;
+        // execute.ts always binds the verified helper before any real journey.
+        await this.step("UI_TREE_REMOVE",()=>this.run(["shell", "rm", "-f", "/sdcard/nalanda-native-1b.xml"]));
+        await this.step("UI_TREE_DUMP",()=>this.run(["shell", "uiautomator", "dump", "/sdcard/nalanda-native-1b.xml"]));
+        xml=await this.step("UI_TREE_READ",()=>this.run(["shell", "cat", "/sdcard/nalanda-native-1b.xml"]));
+      }
       const tree=await this.step("UI_TREE_PARSE",()=>nodes(xml));
       this.cached={value:androidState(tree),at:Date.now()};this.successfulTrees=Math.min(1000,this.successfulTrees+1);return tree;
     });

@@ -4,6 +4,12 @@
 // Scope admission only: full content/secret/identifier/size/artifact checks still apply.
 // No subtree, extension, runtime/profile or operational-data admission is granted.
 export const reviewedV1IntegrationPublicSources = Object.freeze([
+  // Exact independently reviewed native accessibility reader source only.
+  "apps/nalanda-cross-platform/tests/native/android-hint-reader.ts",
+  "apps/nalanda-cross-platform/tests/native/android-hint-reader.test.ts",
+  "apps/nalanda-cross-platform/tests/native/android-hint-reader/AndroidManifest.xml",
+  "apps/nalanda-cross-platform/tests/native/android-hint-reader/SnapshotInstrumentation.java",
+
   // Independently reviewed overnight product and exact hosted-window sources.
   // Exact paths only; every existing content and private-artifact check applies.
   "app/api/expenses/[id]/payment-record/route.ts",

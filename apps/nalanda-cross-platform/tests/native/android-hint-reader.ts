@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
+
+export const hintReaderPackage = "com.nalandaps.qa.snapshot";
+export const hintReaderComponent = `${hintReaderPackage}/.SnapshotInstrumentation`;
+const sourceRoot = "apps/nalanda-cross-platform/tests/native/android-hint-reader/";
+const protocol = "NPS_NATIVE_HINT_TREE_V1";
+const limit = 65536;
+const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+const refusal = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
+export type HelperStage = "android-helper-install"|"android-helper-uninstall";
+export type HelperRun = (args: string[], stage?: HelperStage, rejectStderr?: boolean) => Promise<string>;
+export type HelperState = {
+  absent: boolean; installAttempts: number; installed: boolean; hashVerified: boolean;
+  captures: number; remote: "NOT_EXECUTED"|"SETTLED"|"UNKNOWN";
+  cleanup: "NOT_EXECUTED"|"VERIFIED"|"UNRECONCILED";
+};
+export function helperState(): HelperState {
+  return {absent:false,installAttempts:0,installed:false,hashVerified:false,captures:0,remote:"NOT_EXECUTED",cleanup:"NOT_EXECUTED"};
+}
+
+/** Only a complete, request-bound final instrumentation Bundle is a capture. */
+export function parseHintBundle(output: string, nonce: string): string {
+  assert(/^[a-f0-9]{32}$/.test(nonce) && Buffer.byteLength(output,"utf8") <= 100000, refusal);
+  const fields = new Map<string,string>();let finished = false;
+  const allowed = new Set(["nps_protocol","nps_nonce","nps_status","nps_payload","nps_bytes","nps_sha256"]);
+  for (const line of output.split(/\r?\n/)) {
+    if (line === "") continue;
+    if (line === "INSTRUMENTATION_CODE: -1") {assert(!finished,refusal);finished=true;continue;}
+    const match = /^INSTRUMENTATION_RESULT: (nps_[a-z0-9]+)=(.*)$/.exec(line);
+    assert(!finished && match && allowed.has(match[1]) && !fields.has(match[1]),refusal);
+    fields.set(match[1],match[2]);
+  }
+  assert(finished && fields.size === 6 && fields.get("nps_protocol") === protocol && fields.get("nps_nonce") === nonce && fields.get("nps_status") === "PASS",refusal);
+  const encoded = fields.get("nps_payload")!, size = fields.get("nps_bytes")!, sha = fields.get("nps_sha256")!;
+  assert(/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) && /^(?:[1-9][0-9]{0,4})$/.test(size) && /^[a-f0-9]{64}$/.test(sha),refusal);
+  const bytes=Buffer.from(encoded,"base64");
+  assert(bytes.length > 0 && bytes.length <= limit && bytes.length === Number(size) && bytes.toString("base64") === encoded && digest(bytes) === sha,refusal);
+  const xml=bytes.toString("utf8");
+  assert(Buffer.from(xml,"utf8").equals(bytes) && xml.startsWith("<hierarchy>") && xml.endsWith("</hierarchy>") && !/<!|<\?/.test(xml),refusal);
+  return canonicalHintXml(xml);
+}
+function canonicalHintXml(xml:string):string {
+  // This protocol has only hierarchy/node elements and attributes: no text, DTD or PI.
+  const tags:string[]=[];let start=0,quote="";
+  for(let i=0;i<xml.length;i++) {
+    if(i===start)assert(xml[i]==="<",refusal);
+    if(quote){if(xml[i]===quote)quote="";}
+    else if(xml[i]==='"'||xml[i]==="'")quote=xml[i];
+    else if(xml[i]===">"){tags.push(xml.slice(start,i+1));start=i+1;}
+  }
+  assert(start===xml.length && quote==="",refusal);
+  let depth=0, roots=0, nodes=0, rootNodes=0;const secrets:boolean[]=[];const canonical:string[]=[];
+  const named:Record<string,string>={amp:"&",lt:"<",gt:">",quot:'"',apos:"'"};
+  const decode=(value:string)=>{
+    assert(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value) && !/&(?!(?:amp|lt|gt|quot|apos|#[0-9]+|#x[a-fA-F0-9]+);)/.test(value),refusal);
+    return value.replace(/&([^;]+);/g,(_all,entity:string)=>{
+      if(Object.hasOwn(named,entity))return named[entity];
+      const n=entity.startsWith("#x")?parseInt(entity.slice(2),16):Number(entity.slice(1));
+      assert(Number.isSafeInteger(n) && (n===9||n===10||n===13||n>=32&&n<=0xd7ff||n>=0xe000&&n<=0xfffd||n>=0x10000&&n<=0x10ffff),refusal);return String.fromCodePoint(n);
+    });
+  };
+  const escape=(value:string)=>value.replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll("'","&apos;");
+  for(const tag of tags) {
+    if(tag==="<hierarchy>"){assert(depth===0 && roots++===0,refusal);depth++;secrets.push(false);canonical.push(tag);}
+    else if(tag==="</hierarchy>"){assert(depth===1,refusal);depth--;secrets.pop();canonical.push(tag);}
+    else if(tag==="</node>"){assert(depth>1,refusal);depth--;secrets.pop();canonical.push(tag);}
+    else {
+      assert(depth>=1 && depth<=129 && ++nodes<=1000 && /^<node\s/.test(tag),refusal);
+      if(depth===1)assert(++rootNodes===1,refusal);
+      const attrs=new Map<string,string>();let at=5;
+      const attr=/\s+([\w-]+)=(?:"([^"<]*)"|'([^'<]*)')/y;
+      while(at<tag.length) {
+        attr.lastIndex=at;const item=attr.exec(tag);if(!item)break;
+        assert(!attrs.has(item[1]),refusal);attrs.set(item[1],decode(item[2]??item[3]));at=attr.lastIndex;
+      }
+      assert(/^\s*\/?>$/.test(tag.slice(at)),refusal);
+      const metadata=["package","class","password","focused","clickable","enabled","bounds"],values=["text","content-desc","resource-id","hint"];
+      assert(metadata.every(key=>attrs.has(key)) && attrs.get("package")==="com.nalandaps.erp" && ["password","focused","clickable","enabled"].every(key=>/^(?:true|false)$/.test(attrs.get(key)!)) && /^\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]$/.test(attrs.get("bounds")!),refusal);
+      assert([...attrs.keys()].every(key=>metadata.includes(key)||values.includes(key)),refusal);
+      assert(attrs.get("password")==="true" ? values.every(key=>!attrs.has(key)) : values.every(key=>attrs.has(key)),refusal);
+      const secret=attrs.get("password")==="true";assert(!secrets.includes(true)||secret,refusal);
+      canonical.push("<node "+[...attrs].map(([key,value])=>`${key}="${escape(value)}"`).join(" ")+(tag.endsWith("/>")?"/>":">"));
+      if(!tag.endsWith("/>")){depth++;secrets.push(secret);}
+    }
+  }
+  assert(roots===1 && nodes>0 && rootNodes===1 && depth===0 && secrets.length===0,refusal);
+  return canonical.join("");
+}
+
+/** APK binary-manifest readback; only this self-targeted, permission-free helper. */
+export function validateHelperManifest(output:string) {
+  assert(output.length <= 32768,"ANDROID_HINT_READER_MANIFEST_REFUSED");
+  const entries:{name:string;indent:number;attrs:Map<string,string>}[]=[];let current:typeof entries[number]|undefined;
+  for(const line of output.split(/\r?\n/)) {
+    const element=/^(\s*)E: ([\w-]+) \(line=\d+\)$/.exec(line);
+    if(element){current={name:element[2],indent:element[1].length,attrs:new Map()};entries.push(current);continue;}
+    const attr=/^\s*A: ((?:android:)?[\w]+)(?:\([^)]*\))?=(.*)$/.exec(line);
+    if(attr){assert(current && !current.attrs.has(attr[1]),"ANDROID_HINT_READER_MANIFEST_REFUSED");current.attrs.set(attr[1],attr[2]);continue;}
+    assert(line==="" || /^\s*N: android=http:\/\/schemas\.android\.com\/apk\/res\/android$/.test(line),"ANDROID_HINT_READER_MANIFEST_REFUSED");
+  }
+  assert(entries.length===4 && entries[0].name==="manifest" && entries.slice(1).every(e=>e.indent===entries[0].indent+2),"ANDROID_HINT_READER_MANIFEST_REFUSED");
+  const one=(name:string)=>{const matches=entries.filter(e=>e.name===name);assert(matches.length===1,"ANDROID_HINT_READER_MANIFEST_REFUSED");return matches[0].attrs;};
+  const manifest=one("manifest"),sdk=one("uses-sdk"),instrumentation=one("instrumentation"),app=one("application");
+  const known={manifest:["package","android:versionCode","android:versionName","platformBuildVersionCode","platformBuildVersionName","android:compileSdkVersion","android:compileSdkVersionCodename"],"uses-sdk":["android:minSdkVersion","android:targetSdkVersion"],instrumentation:["android:name","android:targetPackage","android:functionalTest","android:handleProfiling"],application:["android:debuggable","android:testOnly","android:allowBackup","android:label"]};
+  for(const entry of entries)assert([...entry.attrs.keys()].every(key=>known[entry.name as keyof typeof known]?.includes(key)),"ANDROID_HINT_READER_MANIFEST_REFUSED");
+  const literal=(attrs:Map<string,string>,key:string,value:string)=>assert(attrs.get(key)===`"${value}" (Raw: "${value}")`,"ANDROID_HINT_READER_MANIFEST_REFUSED");
+  literal(manifest,"package",hintReaderPackage);literal(instrumentation,"android:name",`${hintReaderPackage}.SnapshotInstrumentation`);literal(instrumentation,"android:targetPackage",hintReaderPackage);
+  assert(sdk.get("android:minSdkVersion")==="(type 0x10)0x1c" && sdk.get("android:targetSdkVersion")==="(type 0x10)0x23","ANDROID_HINT_READER_MANIFEST_REFUSED");
+  assert(app.get("android:debuggable")==="(type 0x12)0xffffffff" && app.get("android:testOnly")==="(type 0x12)0xffffffff" && app.get("android:allowBackup")==="(type 0x12)0x0","ANDROID_HINT_READER_MANIFEST_REFUSED");
+}
+
+function ownFile(file:string,max=5000000) {
+  const st=lstatSync(file);assert(st.isFile() && !st.isSymbolicLink() && st.size>0 && st.size<=max,"ANDROID_HINT_READER_FILE_REFUSED");return realpathSync(file);
+}
+export async function buildHintReader(aapt:string,productMetadata:string,workspace:string,output:string,observe?:ProducerProcessObserver) {
+  assert(process.platform==="linux" && process.env.GITHUB_ACTIONS==="true" && process.env.RUNNER_ENVIRONMENT==="github-hosted","ANDROID_HINT_READER_BUILD_SCOPE_REFUSED");
+  const sdkHome=realpathSync(process.env.ANDROID_HOME!),toolDir=path.dirname(realpathSync(aapt));
+  assert(path.dirname(path.dirname(toolDir))===sdkHome,"ANDROID_HINT_READER_SDK_BINDING_REFUSED");
+  const compile=[...productMetadata.matchAll(/\bcompileSdkVersion='([1-9][0-9]{1,2})'/g)];
+  assert(compile.length===1,"ANDROID_HINT_READER_COMPILE_SDK_REFUSED");
+  const androidJar=ownFile(path.join(sdkHome,"platforms",`android-${compile[0][1]}`,"android.jar"),100000000);
+  const javaHome=realpathSync(process.env.JAVA_HOME!),tools={javac:ownFile(path.join(javaHome,"bin/javac"),100000000),keytool:ownFile(path.join(javaHome,"bin/keytool"),100000000),aapt:ownFile(aapt,100000000),aapt2:ownFile(path.join(toolDir,"aapt2"),100000000),d8:ownFile(path.join(toolDir,"d8")),zipalign:ownFile(path.join(toolDir,"zipalign"),100000000),apksigner:ownFile(path.join(toolDir,"apksigner"))};
+  // This sibling is outside every native artifact upload path, including private
+  // process evidence. Its ephemeral test keystore and helper APK are never uploaded.
+  const temp=realpathSync(process.env.RUNNER_TEMP!);assert(realpathSync(path.dirname(output))===temp,"ANDROID_HINT_READER_BUILD_OUTPUT_REFUSED");
+  const build=path.join(temp,"native-hint-reader-build-"+randomBytes(16).toString("hex"));assert(!existsSync(build),"ANDROID_HINT_READER_BUILD_OUTPUT_EXISTS");mkdirSync(build,{mode:0o700});
+  const run=(stage:string,tool:string,args:string[],env?:Record<string,string>)=>producerProcess({stage,tool,args,env,timeoutMs:30000},build,undefined,observe);
+  const version=(await run("android-helper-javac",tools.javac,["--version"])).trim();assert(/^javac 17\.[0-9]+\.[0-9]+(?:[+\w.-]*)?$/.test(version),"ANDROID_HINT_READER_JDK_REFUSED");
+  const sources:Record<string,string>={};
+  const builderSource="apps/nalanda-cross-platform/tests/native/android-hint-reader.ts",builderBytes=readFileSync(ownFile(path.join(workspace,...builderSource.split("/"))));
+  assert(execFileSync("git",["show",`HEAD:${builderSource}`],{cwd:workspace,windowsHide:true}).equals(builderBytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");sources[builderSource]=digest(builderBytes);
+  for(const name of ["SnapshotInstrumentation.java","AndroidManifest.xml"]) {
+    const relative=sourceRoot+name,original=ownFile(path.join(workspace,...relative.split("/"))),bytes=readFileSync(original);
+    assert(execFileSync("git",["show",`HEAD:${relative}`],{cwd:workspace,windowsHide:true}).equals(bytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");
+    sources[relative]=digest(bytes);writeFileSync(path.join(build,name),bytes,{flag:"wx",mode:0o600});
+  }
+  const classes=path.join(build,"classes");mkdirSync(classes,{mode:0o700});
+  await run("android-helper-javac",tools.javac,["-source","8","-target","8","-bootclasspath",androidJar,"-sourcepath","","-implicit:none","-d",classes,path.join(build,"SnapshotInstrumentation.java")]);
+  const compiled=["SnapshotInstrumentation.class","SnapshotInstrumentation$BoundedBytes.class"].map(name=>ownFile(path.join(classes,"com/nalandaps/qa/snapshot",name)));
+  await run("android-helper-dex",tools.d8,["--lib",androidJar,"--min-api","28","--output",build,...compiled]);ownFile(path.join(build,"classes.dex"));
+  const unsigned=path.join(build,"unsigned.apk"),aligned=path.join(build,"aligned.apk"),apk=path.join(build,"helper.apk");
+  await run("android-helper-manifest",tools.aapt2,["link","-I",androidJar,"--manifest",path.join(build,"AndroidManifest.xml"),"-o",unsigned]);
+  await run("android-helper-package",tools.aapt,["add",unsigned,"classes.dex"]);
+  await run("android-helper-align",tools.zipalign,["4",unsigned,aligned]);
+  const password=randomBytes(24).toString("hex"),env={NALANDA_QA_HELPER_TEST_PASSWORD:password},key=path.join(build,"test-only.p12");
+  await run("android-helper-keygen",tools.keytool,["-genkeypair","-keystore",key,"-storetype","PKCS12","-storepass:env","NALANDA_QA_HELPER_TEST_PASSWORD","-keypass:env","NALANDA_QA_HELPER_TEST_PASSWORD","-alias","synthetic-qa-only","-keyalg","RSA","-keysize","2048","-validity","2","-dname","CN=Synthetic Native QA Only","-noprompt"],env);chmodSync(key,0o600);
+  await run("android-helper-sign",tools.apksigner,["sign","--ks",key,"--ks-key-alias","synthetic-qa-only","--ks-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--key-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--out",apk,aligned],env);
+  const verification=await run("android-helper-verify",tools.apksigner,["verify","--verbose","--print-certs",apk]);
+  const signers=[...verification.matchAll(/^Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]{64})$/gm)];assert(signers.length===1 && !/^Signer #2 /m.test(verification),"ANDROID_HINT_READER_SIGNER_REFUSED");
+  validateHelperManifest(await run("android-helper-metadata",tools.aapt,["dump","xmltree",apk,"AndroidManifest.xml"]));
+  ownFile(apk);const sha256=digest(readFileSync(apk));
+  const source=execFileSync("git",["rev-parse","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim(),tree=execFileSync("git",["show","-s","--format=%T","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim();
+  const sdkJars=Object.fromEntries(["d8.jar","apksigner.jar"].map(name=>[name,digest(readFileSync(ownFile(path.join(toolDir,"lib",name),100000000)))]));
+  const receipt={classification:"TEST_ONLY_HELPER_NOT_PRODUCT_OR_PRODUCTION_TRUST",source,tree,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,sources,tools:Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,digest(readFileSync(file))])),sdkJars,platformJarSha256:digest(readFileSync(androidJar)),compileSdk:Number(compile[0][1]),javac:version,apkSha256:sha256,certificateSha256:signers[0][1].toLowerCase()};
+  writeFileSync(path.join(output,"hint-reader-build-private.json"),JSON.stringify(receipt),{flag:"wx",mode:0o600});
+  return {apk,sha256};
+}
+
+export class AndroidHintReader {
+  readonly state=helperState();
+  private installationClaimed=false;
+  private cleanupClaimed=false;
+  private captureInFlight=false;
+  private readonly artifact:Readonly<{apk:string;sha256:string}>;
+  constructor(private readonly run:HelperRun,private readonly hostSettled:()=>boolean,artifact:{apk:string;sha256:string}) {this.artifact=Object.freeze({...artifact});}
+  async install() {
+    assert(!this.installationClaimed && this.state.installAttempts===0 && !this.state.installed,"ANDROID_HINT_READER_INSTALL_ONCE_REFUSED");this.installationClaimed=true;
+    assert((await this.run(["shell","pm","list","packages",hintReaderPackage])).trim()==="","ANDROID_HINT_READER_PREEXISTING_PACKAGE_REFUSED");this.state.absent=true;
+    assert(digest(readFileSync(ownFile(this.artifact.apk)))===this.artifact.sha256,"ANDROID_HINT_READER_ARTIFACT_CHANGED");
+    this.state.installAttempts=1;
+    assert((await this.run(["install","-t",this.artifact.apk],"android-helper-install")).split(/\r?\n/).includes("Success"),"ANDROID_HINT_READER_INSTALL_FAILED");this.state.installed=true;
+    await this.verifyInstalled();this.state.hashVerified=true;
+  }
+  private async verifyInstalled() {
+    const paths=(await this.run(["shell","pm","path",hintReaderPackage])).trim().split(/\r?\n/);
+    assert(paths.length===1 && /^package:\/data\/app\/[A-Za-z0-9_./~+=-]+\/base\.apk$/.test(paths[0]),"ANDROID_HINT_READER_INSTALLED_PATH_REFUSED");
+    const file=paths[0].slice(8),sum=(await this.run(["shell","sha256sum",file])).trim();
+    assert(sum===`${this.artifact.sha256}  ${file}`,"ANDROID_HINT_READER_INSTALLED_HASH_REFUSED");
+  }
+  async capture() {
+    assert(this.state.hashVerified && this.state.cleanup==="NOT_EXECUTED" && this.state.remote!=="UNKNOWN" && this.state.captures<1000,refusal);
+    const nonce=randomBytes(16).toString("hex");this.state.remote="UNKNOWN";this.captureInFlight=true;
+    try {
+      const output=await this.run(["shell","am","instrument","-w","-r","-e","nonce",nonce,hintReaderComponent]);
+      const xml=parseHintBundle(output,nonce);
+      await this.reconcile();this.state.captures++;return xml;
+    } catch(error) {
+      if(error instanceof Error && /^QA_PROCESS_[A-Z_]+$/.test(error.message))throw error;
+      throw Error(refusal);
+    } finally {this.captureInFlight=false;}
+  }
+  private async reconcile() {
+    assert(this.hostSettled(),"ANDROID_HINT_READER_REMOTE_UNRECONCILED");
+    await this.verifyInstalled();
+    await this.run(["shell","am","force-stop",hintReaderPackage]);
+    const names=(await this.run(["shell","ps","-A","-o","NAME"],undefined,true)).split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    assert(names.length>1 && names[0]==="NAME" && names.length<=1000 && names.slice(1).every(s=>s.length<=256 && !/\s/.test(s) && !s.endsWith("+")) && !names.slice(1).some(s=>s===hintReaderPackage || s.startsWith(hintReaderPackage+":")),"ANDROID_HINT_READER_REMOTE_UNRECONCILED");
+    // API35 binder-death/AMS cleanup tears down this helper's automation when its
+    // verified-owned process dies. This proves helper settlement, not global OS idleness.
+    this.state.remote="SETTLED";
+  }
+  async cleanup() {
+    if(this.state.installAttempts===0)return;
+    assert(!this.captureInFlight && !this.cleanupClaimed,"ANDROID_HINT_READER_CLEANUP_CONCURRENCY_REFUSED");this.cleanupClaimed=true;
+    try {
+      assert(this.hostSettled() && this.state.absent,"ANDROID_HINT_READER_CLEANUP_OWNERSHIP_REFUSED");
+      if(this.state.remote==="UNKNOWN")await this.reconcile();
+      const installed=(await this.run(["shell","pm","list","packages",hintReaderPackage])).trim();
+      if(installed!=="") {
+        assert(installed===`package:${hintReaderPackage}`,"ANDROID_HINT_READER_CLEANUP_OWNERSHIP_REFUSED");
+        // Reverify before every destructive boundary, even after a failed/uncertain install.
+        await this.verifyInstalled();
+        await this.run(["shell","am","force-stop",hintReaderPackage]);
+        await this.verifyInstalled();
+        assert((await this.run(["uninstall",hintReaderPackage],"android-helper-uninstall")).trim()==="Success","ANDROID_HINT_READER_UNINSTALL_FAILED");
+      }
+      assert((await this.run(["shell","pm","list","packages",hintReaderPackage])).trim()==="","ANDROID_HINT_READER_CLEANUP_ABSENCE_FAILED");
+      this.state.cleanup="VERIFIED";
+    } catch {this.state.cleanup="UNRECONCILED";throw Error("ANDROID_HINT_READER_CLEANUP_UNRECONCILED");}
+  }
+}
