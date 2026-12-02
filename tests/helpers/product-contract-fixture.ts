@@ -49,14 +49,16 @@ export function fixture(options:{recipeTail?:string;badNodeLayer?:boolean;badToo
  const policy:InputPolicy={classification:"HARNESS_ONLY",publicKey:pair.publicKey.export({type:"spki",format:"pem"}).toString(),identity:ident() as any,subjectSha256:"",now,toolPins:Object.fromEntries(TOOL_NAMES.map(n=>[n,{sha256:d.tools[n].sha256,version:d.tools[n].version,archiveSha256:JSON.parse(get(d.tools[n].archive).toString()).archiveSha256}])) as InputPolicy["toolPins"]};
  const envelope=(raw=Buffer.from(JSON.stringify(d)))=>{policy.subjectSha256=hashBytes(raw);return Buffer.from(JSON.stringify({payload:raw.toString("base64url"),signature:sign(null,raw,pair.privateKey).toString("base64url")}));};
  const verified=()=>verifyInputs(envelope(),get,policy);
- const python=execFileSync("python",["-c","import sys;print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
+ let python: string | undefined;
+ // Refused inputs need no adapter. Resolve only on explicit Python use or a mapped child.
+ const resolvePython=()=>python??=execFileSync("python",["-c","import sys;print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
  const standin=path.join(root,"HARNESS_ONLY_child.py");writeFileSync(standin,STANDIN);
  const harness=(scenario="positive"):ProductHarness=>({classification:"HARNESS_ONLY",command:(command,work)=>{
   if((command.stage==="build"&&scenario==="startup")||(command.stage==="grype"&&scenario==="scanner-startup"))return {...command,tool:path.join(root,"missing-executable")};
-  if(["build","syft","trivy","grype","trivy-db-status","grype-db-status"].includes(command.stage))return {stage:command.stage,tool:python,args:[standin,command.stage,work,d.source,d.architecture,scenario],timeoutMs:scenario==="timeout"&&command.stage==="build"?200:10000};
-  return {...command,tool:python};
+  if(["build","syft","trivy","grype","trivy-db-status","grype-db-status"].includes(command.stage))return {stage:command.stage,tool:resolvePython(),args:[standin,command.stage,work,d.source,d.architecture,scenario],timeoutMs:scenario==="timeout"&&command.stage==="build"?200:10000};
+  return {...command,tool:resolvePython()};
  }});
- return {root,workspace,d:d as InputDocument,blobs,put,get,policy,envelope,verified,harness,python,dispose:()=>rmSync(root,{recursive:true,force:true})};
+ return {root,workspace,d:d as InputDocument,blobs,put,get,policy,envelope,verified,harness,get python(){return resolvePython();},dispose:()=>rmSync(root,{recursive:true,force:true})};
 }
 
 export function tarBytes(files:Record<string,Buffer>){const parts:Buffer[]=[];for(const [name,bytes] of Object.entries(files)){const h=Buffer.alloc(512);h.write(name,0,100);h.write("0000644\0",100);h.write("0000000\0",108);h.write("0000000\0",116);h.write(bytes.length.toString(8).padStart(11,"0")+"\0",124);h.write("00000000000\0",136);h.fill(32,148,156);h[156]=48;h.write("ustar\0",257);h.write("00",263);const sum=h.reduce((a,b)=>a+b,0);h.write(sum.toString(8).padStart(6,"0")+"\0 ",148);parts.push(h,bytes,Buffer.alloc((512-bytes.length%512)%512));}return Buffer.concat([...parts,Buffer.alloc(1024)]);}
