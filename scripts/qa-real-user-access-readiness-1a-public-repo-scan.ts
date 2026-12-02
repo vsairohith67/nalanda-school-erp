@@ -21,7 +21,7 @@ const allowedRoots = ["app", "components", "config", "deploy/portable", "docs", 
 const allowedRootFiles = new Set(["apps/nalanda-biometric-bridge/package.json","apps/nalanda-cross-platform/package.json","middleware.ts","package.json","pnpm-lock.yaml","Dockerfile","deploy/portable/Caddyfile","next.config.ts","tsconfig.tools-qa-support.json","pnpm-workspace.yaml","vitest.config.ts"]);
 // RECOVERY-WINDOWS-AUTH-LIFECYCLE-1A admits these exact reviewed source files.
 // Binary/secret/contact checks below still apply; no package/cache subtree is admitted.
-for (const file of ["src-tauri/Cargo.lock", "src-tauri/Cargo.toml", "src/App.tsx", "src/auth.ts", "src/auth-lifecycle.test.ts"]) allowedRootFiles.add(`apps/nalanda-cross-platform/${file}`);
+for (const file of ["src-tauri/Cargo.lock", "src-tauri/Cargo.toml", "src/App.tsx", "src/auth.ts", "src/auth-lifecycle.test.ts", "src/native.ts", "src/native-vault-contract.test.ts"]) allowedRootFiles.add(`apps/nalanda-cross-platform/${file}`);
 // Reviewed reference-observation source/tests only. No binary, vault, cache,
 // private reference payload, or broad native-subtree exception is admitted.
 for (const file of ["src/offline-adapter.ts", "src/reference-refresh.ts", "src/reference-refresh.test.ts"]) allowedRootFiles.add(`apps/nalanda-cross-platform/${file}`);

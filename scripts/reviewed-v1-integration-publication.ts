@@ -108,6 +108,8 @@ export const reviewedV1IntegrationPublicSources = Object.freeze([
   "apps/nalanda-cross-platform/src/App.tsx",
   "apps/nalanda-cross-platform/src/auth-lifecycle.test.ts",
   "apps/nalanda-cross-platform/src/auth.ts",
+  "apps/nalanda-cross-platform/src/native.ts",
+  "apps/nalanda-cross-platform/src/native-vault-contract.test.ts",
   "apps/nalanda-cross-platform/src/offline-adapter.ts",
   "apps/nalanda-cross-platform/src/reference-refresh.test.ts",
   "apps/nalanda-cross-platform/src/reference-refresh.ts",
