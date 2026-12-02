@@ -16,7 +16,8 @@ const sodiumCause=error=>sodiumCauses.has(error?.message)?error.message:"MINIMUM
 const sodiumCleanupCause=error=>error?.message==="MINIMUM_SODIUM_CLEANUP_REFUSED"?error.message:"MINIMUM_SODIUM_CLEANUP_FAILED";
 export function sodiumArchiveDownload(name,destination,request=httpsRequest) {
  if(!sodiumFiles.includes(name))throw Error("MINIMUM_SODIUM_FILE_REFUSED");
- const limit=name.endsWith(".minisig")?4096:40*1024*1024;
+ // Only the exact signed MSVC ZIP gets the larger finite acquisition bound.
+ const limit=name.endsWith(".minisig")?4096:name==="libsodium-1.0.22-stable-msvc.zip"?48*1024*1024:40*1024*1024;
  // Direct HTTPS requests do not import Docker/proxy credentials, follow redirects, or retry.
  return new Promise((resolve,reject)=>{
   let child,response,done=false,bytes=0;const chunks=[];

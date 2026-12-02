@@ -14,14 +14,14 @@ const source = (file: string) => readFileSync(path.join(root, file), "utf8");
 describe("SOURCE_ONLY pinned Windows libsodium acquisition; no compiler or signature acceptance",()=>{
  const archive="libsodium-1.0.22-stable-msvc.zip",lock=()=>source("apps/nalanda-cross-platform/src-tauri/Cargo.lock");
  const bytes=Buffer.from("invented archive control; not a signed library");
- function requestControl(kind:string,calls:unknown[]) {
+ function requestControl(kind:string,calls:unknown[],length?:number) {
   return (url:string,options:unknown,callback:(incoming:SodiumResponse)=>void)=>{
    calls.push({url,options});const child=new EventEmitter() as EventEmitter&{end:()=>void;destroy:()=>void};child.destroy=vi.fn();
    child.end=()=>queueMicrotask(()=>{
     if(kind==="DNS"){child.emit("error",Error("invented private DNS detail"));return;}
     if(kind==="TIMEOUT")return;
     const incoming=new PassThrough() as PassThrough&{statusCode:number;headers:Record<string,string>};incoming.statusCode=kind==="REDIRECT"?302:200;
-    incoming.headers=kind==="SIZE"?{"content-length":"41943041"}:kind==="TRUNCATED"?{"content-length":String(bytes.length+1)}:{};
+    incoming.headers=kind==="SIZE"?{"content-length":"50331649"}:kind==="TRUNCATED"?{"content-length":String(bytes.length+1)}:kind==="HEADER"?{"content-length":String(length)}:{};
     callback(incoming);if(!incoming.destroyed)incoming.end(kind==="EMPTY"?Buffer.alloc(0):bytes);
    });return child;
   };
@@ -43,6 +43,43 @@ describe("SOURCE_ONLY pinned Windows libsodium acquisition; no compiler or signa
    if(kind==="TIMEOUT")await vi.advanceTimersByTimeAsync(30000);
    await pending;expect(calls).toHaveLength(1);expect(existsSync(file)).toBe(false);
   }finally{vi.useRealTimers();rmSync(directory,{recursive:true});}
+ });
+ // Fixture-only HTTP controls: passing a header bound is not signed archive acceptance.
+ // Deliberately short bodies distinguish allowed headers from the body-length guard
+ // without allocating the actual42,832,155-byte ZIP or a48MiB boundary body.
+ it.each([
+  [archive,42832155,"BODY_REFUSED"],
+  [archive,48*1024*1024,"BODY_REFUSED"],
+  [archive,48*1024*1024+1,"SIZE_REFUSED"],
+  ["LATEST.tar.gz",40*1024*1024,"BODY_REFUSED"],
+  ["LATEST.tar.gz",40*1024*1024+1,"SIZE_REFUSED"],
+  ["LATEST.tar.gz.minisig",4096,"BODY_REFUSED"],
+  ["LATEST.tar.gz.minisig",4097,"SIZE_REFUSED"],
+  [archive+".minisig",4096,"BODY_REFUSED"],
+  [archive+".minisig",4097,"SIZE_REFUSED"],
+ ] as const)("preserves the exact file-specific header bound for %s at%i bytes",async(name,length,cause)=>{
+  const directory=mkdtempSync(path.join(tmpdir(),"nps-sodium-size-control-")),file=path.join(directory,name),calls:unknown[]=[];
+  try{
+   await expect(sodiumArchiveDownload(name,file,requestControl("HEADER",calls,length))).rejects.toThrow("MINIMUM_SODIUM_"+cause);
+   expect(calls).toHaveLength(1);expect(existsSync(file)).toBe(false);
+  }finally{rmSync(directory,{recursive:true});}
+ });
+ it("refuses an unknown-length MSVC stream at48MiB plus one byte without retry or output",async()=>{
+  const directory=mkdtempSync(path.join(tmpdir(),"nps-sodium-size-control-")),file=path.join(directory,archive),calls:unknown[]=[];let emittedBytes=0;
+  const request=(url:string,options:unknown,callback:(incoming:SodiumResponse)=>void)=>{
+   calls.push({url,options});const child=new EventEmitter() as EventEmitter&{end:()=>void;destroy:()=>void};child.destroy=vi.fn();
+   child.end=()=>queueMicrotask(()=>{
+    const incoming=new PassThrough() as PassThrough&{statusCode:number;headers:Record<string,string>};incoming.statusCode=200;incoming.headers={};callback(incoming);
+    // Reuse a64KiB fixture chunk; the real helper must count the entire stream.
+    const chunk=Buffer.alloc(64*1024);
+    for(let i=0;i<768&&!incoming.destroyed;i++){emittedBytes+=chunk.length;incoming.write(chunk);}
+    if(!incoming.destroyed){emittedBytes++;incoming.end(Buffer.from([0]));}
+   });return child;
+  };
+  try{
+   await expect(sodiumArchiveDownload(archive,file,request)).rejects.toThrow("MINIMUM_SODIUM_SIZE_REFUSED");
+   expect(emittedBytes).toBe(48*1024*1024+1);expect(calls).toHaveLength(1);expect(existsSync(file)).toBe(false);
+  }finally{rmSync(directory,{recursive:true});}
  });
  it("allocates signed source and MSVC fallback pairs in upstream dispatch order",async()=>{
   const downloads:string[]=[];
