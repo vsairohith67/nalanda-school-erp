@@ -23,9 +23,9 @@ const bound = (value: number) => Math.max(0, Math.min(1000, Math.trunc(value)));
 type UiNode = Record<string, string>;
 // Fixed product labels only. Editable text is a value, never a field identity.
 const androidInputCatalog = {
-  DRAFT_PURPOSE: {name: "Student, vendor or purpose", hint: "Student, vendor or purpose e.g. April fee · NPS-1042", placeholder: "e.g. April fee · NPS-1042"},
-  DRAFT_AMOUNT: {name: "Amount (₹)", hint: "Amount (₹) 0.00", placeholder: "0.00"},
-  RESET_CONFIRMATION: {name: "Type ERASE LOCAL DRAFTS", hint: null, placeholder: null},
+  DRAFT_PURPOSE: {id: "draft-purpose", name: "Student, vendor or purpose", hint: "Student, vendor or purpose e.g. April fee · NPS-1042", placeholder: "e.g. April fee · NPS-1042"},
+  DRAFT_AMOUNT: {id: "draft-amount", name: "Amount (₹)", hint: "Amount (₹) 0.00", placeholder: "0.00"},
+  RESET_CONFIRMATION: {id: "reset-confirmation", name: "Type ERASE LOCAL DRAFTS", hint: null, placeholder: null},
 } as const;
 export type AndroidInputKind = keyof typeof androidInputCatalog;
 export type AndroidInputLabel = (typeof androidInputCatalog)[AndroidInputKind]["name"];
@@ -36,11 +36,13 @@ function androidNamedInputRows(tree: readonly UiNode[]) {
   return tree.filter(n=>n.package==="com.nalandaps.erp" && n.class==="android.widget.EditText" && n.password!=="true");
 }
 function androidInputIdentities(node: UiNode): AndroidInputKind[] {
+  // Genuine HTML ids are forwarded by Chromium as native view resource ids.
+  // Keep exact product-owned ids; no package-prefix, suffix or typed-text fallback.
   // Chromium may expose the complete source-defined name+placeholder as one hint.
   // Do not join nodes, match substrings, or use typed text to identify a control.
   return (Object.keys(androidInputCatalog) as AndroidInputKind[]).filter(kind=>{
     const field=androidInputCatalog[kind];
-    return node["content-desc"]===field.name || node.hint===field.name || (field.hint!==null && node.hint===field.hint);
+    return node["resource-id"]===field.id || node["content-desc"]===field.name || node.hint===field.name || (field.hint!==null && node.hint===field.hint);
   });
 }
 // Legacy placeholders never select a field, but a different known field's
@@ -64,7 +66,7 @@ export function androidInputFields(tree: readonly UiNode[], kind: AndroidInputKi
 function androidInputChannels(tree: readonly UiNode[]) {
   const rows=androidNamedInputRows(tree);
   const channel=(key:string)=>({attributes:bound(rows.filter(n=>Object.hasOwn(n,key)).length),nonempty:bound(rows.filter(n=>typeof n[key]==="string" && n[key].length>0).length)});
-  return {fields:bound(rows.length),text:channel("text"),description:channel("content-desc"),hint:channel("hint")};
+  return {fields:bound(rows.length),text:channel("text"),description:channel("content-desc"),hint:channel("hint"),resourceId:channel("resource-id")};
 }
 function androidInputMatches(tree: readonly UiNode[]) {
   const rows=androidNamedInputRows(tree);
@@ -73,8 +75,9 @@ function androidInputMatches(tree: readonly UiNode[]) {
     const conflicts=rows.filter(n=>{const kinds=androidInputConflictKinds(n);return kinds.length>1 && kinds.includes(kind);}).length;
     const count=androidInputFields(tree,kind).length;
     const legacyPlaceholderOnly=field.placeholder===null?0:rows.filter(n=>androidInputIdentities(n).length===0 && (n["content-desc"]===field.placeholder || n.hint===field.placeholder)).length;
+    const resourceIdMatches=rows.filter(n=>n["resource-id"]===field.id).length;
     const textResemblance=rows.filter(n=>n.text===field.name || (field.hint!==null && n.text===field.hint) || (field.placeholder!==null && n.text===field.placeholder)).length;
-    return [kind,{matches:bound(count),category:conflicts>0?"CONFLICT":count===0?"NONE":count===1?"ONE":"MULTIPLE",conflicts:bound(conflicts),legacyPlaceholderOnly:bound(legacyPlaceholderOnly),textResemblance:bound(textResemblance)}];
+    return [kind,{matches:bound(count),category:conflicts>0?"CONFLICT":count===0?"NONE":count===1?"ONE":"MULTIPLE",conflicts:bound(conflicts),legacyPlaceholderOnly:bound(legacyPlaceholderOnly),textResemblance:bound(textResemblance),resourceIdMatches:bound(resourceIdMatches)}];
   }));
 }
 

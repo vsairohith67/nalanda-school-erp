@@ -103,7 +103,7 @@ it.each(["duplicate","foreign","wrong class"])("keeps PIN field package/class/pa
 // API35 AOSP dump omits hint; these counts diagnose channels, NEVER select text.
 it("observes missing hint channels and source-known text resemblance without accepting typed identity",async()=>{
  const tree=[fieldNode({text:"Student, vendor or purpose","content-desc":""})];const projected=androidState(tree);
- expect(projected.inputChannels).toEqual({fields:1,text:{attributes:1,nonempty:1},description:{attributes:1,nonempty:0},hint:{attributes:0,nonempty:0}});
+ expect(projected.inputChannels).toEqual({fields:1,text:{attributes:1,nonempty:1},description:{attributes:1,nonempty:0},hint:{attributes:0,nonempty:0},resourceId:{attributes:0,nonempty:0}});
  expect(projected.inputMatches.DRAFT_PURPOSE).toMatchObject({matches:0,category:"NONE",textResemblance:1});
  const {adapter,calls}=fieldAdapter(tree);await expect(adapter.input("Synthetic purpose",false,"Student, vendor or purpose")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);
 });
@@ -112,9 +112,54 @@ it("keeps private unknown text out of resemblance and every projected value",()=
  for(const row of Object.values(projected.inputMatches))expect(row).toMatchObject({matches:0,textResemblance:0});expect(JSON.stringify(projected)).not.toContain(privateFieldValue);
 });
 it("excludes password and foreign fields before reading channel values",()=>{
- const password=fieldNode({password:"true"}),foreign=fieldNode({package:"foreign.app"});for(const node of [password,foreign])for(const key of ["text","hint","content-desc"])Object.defineProperty(node,key,{get:()=>{throw Error("PRIVATE_FIELD_READ");},enumerable:true});
- expect(androidState([password,foreign]).inputChannels).toEqual({fields:0,text:{attributes:0,nonempty:0},description:{attributes:0,nonempty:0},hint:{attributes:0,nonempty:0}});
+ const password=fieldNode({password:"true"}),foreign=fieldNode({package:"foreign.app"});for(const node of [password,foreign])for(const key of ["text","hint","content-desc","resource-id"])Object.defineProperty(node,key,{get:()=>{throw Error("PRIVATE_FIELD_READ");},enumerable:true});
+ expect(androidState([password,foreign]).inputChannels).toEqual({fields:0,text:{attributes:0,nonempty:0},description:{attributes:0,nonempty:0},hint:{attributes:0,nonempty:0},resourceId:{attributes:0,nonempty:0}});
 });
 it("bounds all channel and source-resemblance counts without exposing field text",()=>{
  const projected=androidState(Array.from({length:1002},()=>fieldNode({text:"0.00"})));expect(projected.inputChannels.fields).toBe(1000);expect(projected.inputChannels.text).toEqual({attributes:1000,nonempty:1000});expect(projected.inputMatches.DRAFT_AMOUNT.textResemblance).toBe(1000);expect(projected.inputMatches.DRAFT_AMOUNT.matches).toBe(0);
+});
+
+// UNIT_OR_CONTRACT: resource ids are genuine product HTML ids, not entered values.
+const idContracts=fieldContracts.map(field=>({...field,id:{DRAFT_PURPOSE:"draft-purpose",DRAFT_AMOUNT:"draft-amount",RESET_CONFIRMATION:"reset-confirmation"}[field.kind]}));
+const blankNativeField=(id:string,extra:Record<string,string>={})=>fieldNode({text:"","content-desc":"","resource-id":id,...extra});
+it("targets the actual blank two-field native shape by exact purpose and amount ids",async()=>{
+ const tree=[blankNativeField("draft-purpose"),blankNativeField("draft-amount",{bounds:"[40,10][60,30]"})],{adapter,calls}=fieldAdapter(tree);
+ await adapter.input("Synthetic purpose",false,"Student, vendor or purpose");await adapter.input("1.00",false,"Amount (₹)");
+ expect(calls.filter(args=>args[1]==="input").map(args=>args.slice(2))).toEqual([["tap","20","20"],["text","Synthetic%spurpose"],["keyevent","KEYCODE_BACK"],["tap","50","20"],["text","1.00"],["keyevent","KEYCODE_BACK"]]);
+ const projected=androidState(tree);expect(projected.inputChannels).toEqual({fields:2,text:{attributes:2,nonempty:0},description:{attributes:2,nonempty:0},hint:{attributes:0,nonempty:0},resourceId:{attributes:2,nonempty:2}});for(const kind of ["DRAFT_PURPOSE","DRAFT_AMOUNT"])expect(projected.inputMatches[kind]).toMatchObject({matches:1,category:"ONE",resourceIdMatches:1,textResemblance:0});
+});
+it("uses the genuine reset confirmation id while preserving its default semantic field contract",async()=>{
+ const {adapter,calls}=fieldAdapter([blankNativeField("reset-confirmation")]);await adapter.input("ERASE LOCAL DRAFTS");expect(calls.find(args=>args[2]==="text")?.[3]).toBe("ERASE%sLOCAL%sDRAFTS");
+});
+it.each(["draft-purpose-extra","prefix-draft-purpose","DRAFT-PURPOSE"," draft-purpose","draft-purpose ","com.nalandaps.erp:id/draft-purpose","draft-purpose draft-amount",privateFieldValue])("refuses unknown or lookalike resource ids",async id=>{
+ const tree=[blankNativeField(id)],{adapter,calls}=fieldAdapter(tree);let failure;try{await adapter.input("Synthetic purpose",false,"Student, vendor or purpose");}catch(error){failure=adapter.failure(error);}expect(failure).toMatchObject({predicate:"DRAFT_PURPOSE_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});expect(calls.some(args=>args[1]==="input")).toBe(false);const projected=androidState(tree);expect(projected.inputMatches.DRAFT_PURPOSE).toMatchObject({matches:0,category:"NONE",resourceIdMatches:0});expect(JSON.stringify(projected)).not.toContain(privateFieldValue);
+});
+it.each(["duplicate","foreign","password","wrong class","zero bounds"])("preserves native field guards for exact ids: %s",async condition=>{
+ const first=blankNativeField("draft-purpose"),tree=condition==="duplicate"?[first,first]:[{...first,...(condition==="foreign"?{package:"foreign.app"}:condition==="password"?{password:"true"}:condition==="wrong class"?{class:"android.widget.TextView"}:{bounds:"[0,0][0,1]"})}],{adapter,calls}=fieldAdapter(tree);let failure;try{await adapter.input("Synthetic purpose",false,"Student, vendor or purpose");}catch(error){failure=adapter.failure(error);}expect(failure).toMatchObject({predicate:condition==="zero bounds"?"DRAFT_PURPOSE_FIELD_BOUNDS":"DRAFT_PURPOSE_FIELD_UNIQUE",cause:condition==="zero bounds"?"ANDROID_CONTROL_NOT_VISIBLE":"ANDROID_INPUT_NOT_UNIQUE"});expect(calls.some(args=>args[1]==="input")).toBe(false);
+});
+for(const field of idContracts){
+ const other=idContracts.find(candidate=>candidate.kind!==field.kind && candidate.placeholder!==null)!;
+ const conflicts:[string,Record<string,string>][]=[
+  ["other name in description",{"content-desc":other.label}],
+  ["other name in hint",{hint:other.label}],
+  ["other combined hint",{hint:other.combined!}],
+  ["other legacy placeholder description",{"content-desc":other.placeholder!}],
+  ["other legacy placeholder hint",{hint:other.placeholder!}],
+ ];
+ it.each(conflicts)("refuses "+field.kind+" id conflicting with %s",async(_name,attributes)=>{
+  const tree=[blankNativeField(field.id,attributes)],{adapter,calls}=fieldAdapter(tree);await expect(adapter.input("Synthetic purpose",false,field.label)).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);expect(androidState(tree).inputMatches[field.kind]).toMatchObject({matches:0,category:"CONFLICT",conflicts:1,resourceIdMatches:1});
+ });
+ it("keeps consistent "+field.kind+" id and semantic names as one identity",async()=>{const {adapter}=fieldAdapter([blankNativeField(field.id,{hint:field.label})]);await adapter.input("Synthetic purpose",false,field.label);});
+}
+it("does not let typed names or ids spoof a different genuine resource id",async()=>{
+ const tree=[blankNativeField("draft-purpose",{text:"Amount (₹)"})],correct=fieldAdapter(tree);await correct.adapter.input("Synthetic purpose",false,"Student, vendor or purpose");
+ const wrong=fieldAdapter(tree);await expect(wrong.adapter.input("1.00",false,"Amount (₹)")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(wrong.calls.some(args=>args[1]==="input")).toBe(false);
+ const typedId=fieldAdapter([fieldNode({text:"draft-amount"})]);await expect(typedId.adapter.input("1.00",false,"Amount (₹)")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(typedId.calls.some(args=>args[1]==="input")).toBe(false);
+});
+it("does not hide an id-name conflict behind another valid matching id",async()=>{
+ const {adapter,calls}=fieldAdapter([blankNativeField("draft-purpose"),blankNativeField("draft-purpose",{hint:"Amount (₹)"})]);await expect(adapter.input("Synthetic purpose",false,"Student, vendor or purpose")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);
+});
+it("bounds known id counts and withholds private unknown ids from all projection fields",()=>{
+ const known=androidState(Array.from({length:1002},()=>blankNativeField("draft-purpose")));expect(known.inputChannels.resourceId).toEqual({attributes:1000,nonempty:1000});expect(known.inputMatches.DRAFT_PURPOSE).toMatchObject({matches:1000,category:"MULTIPLE",resourceIdMatches:1000});
+ const unknown=androidState([blankNativeField(privateFieldValue)]);expect(unknown.inputMatches.DRAFT_PURPOSE.resourceIdMatches).toBe(0);expect(JSON.stringify(unknown)).not.toContain(privateFieldValue);
 });
