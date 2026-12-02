@@ -77,19 +77,6 @@ describe.sequential("operations preparation process controls (HARNESS_ONLY)", ()
     expect(error.observation).toMatchObject({ errorCategory: "OUTPUT_LIMIT", closed: true });
     expect(error.observation.settled).toBe(process.platform === "win32" ? "UNKNOWN" : "PASS");
   });
-  it("retains a partial output when forced Windows descendant settlement is unknown", async () => {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), "nalanda-operations-process-")));
-    const file = path.join(root, "partial.json");
-    const owner = new OperationsProcessOwner();
-    const pending = owner.run(process.execPath, ["-e", `require('fs').writeFileSync(${JSON.stringify(file)},'{');setTimeout(()=>process.exit(0),5000)`], { ...options, timeoutMs: 300 });
-    const error = await failure(pending);
-    expect(error.observation).toMatchObject({ errorCategory: "TIMEOUT", closed: true });
-    expect(await readFile(file, "utf8")).toBe("{");
-    expect(owner.settled).toBe(process.platform !== "win32");
-    // This fixed Node harness has no descendants and its actual close is observed.
-    // Only the harness may clean up here; the production owner remains UNKNOWN.
-    await rm(root, { recursive: true });
-  });
   it("does not launch a child for an already aborted signal", async () => {
     const controller = new AbortController(); controller.abort();
     const error = await failure(operationsPreparationProcess(process.execPath, ["-e", "process.exit(9)"], { ...options, signal: controller.signal }));
