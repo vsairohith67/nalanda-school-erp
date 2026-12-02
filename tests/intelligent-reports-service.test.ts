@@ -305,11 +305,16 @@ it("1B fixture: 50 historical enrollments and a complete leap academic year cale
   await db.academicYearEnrollment.createMany({data:Array.from({length:50},(_,n)=>({id:`evidence-enrollment-${n}`,studentId:`s${n}`,academicYear:pastYear,className:"7",section:"A",status:"ACTIVE",enrollmentDate:n===3?null:date(n===4?"2024-02-02":"2023-04-01"),exitDate:n===4?date("2024-02-20"):null,notes:"PRIVATE-ENROLLMENT-NARRATIVE"}))});
   const days=[];for(let at=date("2023-04-01").getTime();at<=date("2024-03-31").getTime();at+=86400000){const d=new Date(at).toISOString().slice(0,10);days.push({date:d,type:d>="2024-02-01"&&d<="2024-03-04"?"WORKING_DAY":"NON_WORKING_DAY"});}
   await publishEvidenceCalendar("evidence-calendar","SCHOOL_WIDE",null,null,days);
-  for(let n=1;n<=20;n++){
-    const d=`2024-02-${String(n).padStart(2,"0")}`;
-    await db.studentAttendanceSession.create({data:{id:`evidence-session-${n}`,attendanceDate:date(d),academicYear:pastYear,className:"7",section:"A",status:"LOCKED",operationalCalendarVersionKey:"evidence-calendar",operationalCalendarDayKey:`evidence-calendar-${d}`,notes:"PRIVATE-SESSION-NARRATIVE"}});
-    await db.studentAttendanceRecord.createMany({data:Array.from({length:50},(_,i)=>({sessionId:`evidence-session-${n}`,studentId:`s${i}`,admissionNo:`SYN-${i}`,status:i===2?"ABSENT":i===5&&n===10?"HALF_DAY":n<=18?"PRESENT":"ABSENT",remarks:"PRIVATE-LEAVE-NARRATIVE"})).filter(r=>!(r.studentId==="s1"&&n===18))});
-  }
+  const sessions=Array.from({length:20},(_,index)=>{
+    const n=index+1,d=`2024-02-${String(n).padStart(2,"0")}`;
+    return {id:`evidence-session-${n}`,attendanceDate:date(d),academicYear:pastYear,className:"7",section:"A",status:"LOCKED",operationalCalendarVersionKey:"evidence-calendar",operationalCalendarDayKey:`evidence-calendar-${d}`,notes:"PRIVATE-SESSION-NARRATIVE"};
+  });
+  const records=sessions.flatMap((session,index)=>{
+    const n=index+1;
+    return Array.from({length:50},(_,i)=>({sessionId:session.id,studentId:`s${i}`,admissionNo:`SYN-${i}`,status:i===2?"ABSENT":i===5&&n===10?"HALF_DAY":n<=18?"PRESENT":"ABSENT",remarks:"PRIVATE-LEAVE-NARRATIVE"})).filter(r=>!(r.studentId==="s1"&&n===18));
+  });
+  expect((await db.studentAttendanceSession.createMany({data:sessions})).count).toBe(20);
+  expect((await db.studentAttendanceRecord.createMany({data:records})).count).toBe(999);
   await db.studentLifecycleEvent.create({data:{studentId:"s6",academicYear:pastYear,eventType:"TRANSFERRED",fromClass:"6",toClass:"7",fromSection:"B",toSection:"A",effectiveDate:date("2024-02-10"),evidenceNotes:"PRIVATE-TRANSFER-NARRATIVE"}});
 });
 it("1B real source: exactly 90%, missing date unresolved, true zero, admission and exclusive exit",async()=>{
