@@ -5,10 +5,10 @@ import { PDFDocument } from 'pdf-lib';
 
 const require = createRequire(import.meta.url);
 const nextRequire = createRequire(require.resolve('next/package.json'));
-assert.equal(require('next/package.json').version, '15.5.25');
+assert.equal(require('next/package.json').version, '15.5.28');
 assert.equal(require('react/package.json').version, require('react-dom/package.json').version);
-assert.equal(sharp.versions.sharp, '0.35.4');
-assert.equal(sharp.versions.heif, '1.23.2');
+assert.equal(sharp.versions.sharp, '0.35.5');
+assert.equal(sharp.versions.heif, '1.23.5');
 // Resolve Sharp from Next's actual dependency graph as well as the application.
 assert.equal(nextRequire('sharp').versions.sharp, sharp.versions.sharp);
 assert.equal(nextRequire('sharp').versions.heif, sharp.versions.heif);
