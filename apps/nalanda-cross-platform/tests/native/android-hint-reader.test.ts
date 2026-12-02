@@ -1,13 +1,14 @@
 // UNIT_OR_CONTRACT: pure protocol/manifest parsing and mocked ADB ownership controls.
 // Only owned temporary dummy bytes touch disk. No SDK, Java, Python, device, DB or child executes.
 import { createHash } from "node:crypto";
-import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nodes } from "./android";
+import { processRecorder } from "./execute";
 import { androidInputFields } from "./diagnostics";
-import { AndroidHintReader, hintReaderComponent, hintReaderPackage, parseHintBundle, validateHelperManifest, type HelperStage } from "./android-hint-reader";
+import { AndroidHintReader, hintReaderComponent, hintReaderPackage, ownedHelperCertificate, parseHintBundle, validateHelperManifest, type HelperStage } from "./android-hint-reader";
 
 const NONCE = "a1".repeat(16);
 const CAPTURE_REFUSED = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
@@ -413,4 +414,93 @@ describe("mocked ADB helper ownership and settlement", () => {
     expect(f.reader.state.remote).toBe("SETTLED");
     await f.reader.cleanup(); expect(f.reader.state.cleanup).toBe("VERIFIED");
   });
+});
+
+
+// Public synthetic Node.js v24.19.0 certificate-only test fixtures; no private keys.
+// https://github.com/nodejs/node/tree/v24.19.0/test/fixtures/keys (Node.js MIT license).
+const ownedCertFixture="-----BEGIN CERTIFICATE-----\nMIID6DCCAtCgAwIBAgIUFH02wcL3Qgben6tfIibXitsApCYwDQYJKoZIhvcNAQEL\nBQAwejELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAkNBMQswCQYDVQQHDAJTRjEPMA0G\nA1UECgwGSm95ZW50MRAwDgYDVQQLDAdOb2RlLmpzMQwwCgYDVQQDDANjYTExIDAe\nBgkqhkiG9w0BCQEWEXJ5QHRpbnljbG91ZHMub3JnMCAXDTIyMDkwMzIxNDAzN1oY\nDzIyOTYwNjE3MjE0MDM3WjB9MQswCQYDVQQGEwJVUzELMAkGA1UECAwCQ0ExCzAJ\nBgNVBAcMAlNGMQ8wDQYDVQQKDAZKb3llbnQxEDAOBgNVBAsMB05vZGUuanMxDzAN\nBgNVBAMMBmFnZW50MTEgMB4GCSqGSIb3DQEJARYRcnlAdGlueWNsb3Vkcy5vcmcw\nggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDUVjIK+yDTgnCT3CxChO0E\n37q9VuHdrlKeKLeQzUJW2yczSfNzX/0zfHpjY+zKWie39z3HCJqWxtiG2wxiOI8c\n3WqWOvzVmdWADlh6EfkIlg+E7VC6JaKDA+zabmhPvnuu3JzogBMnsWl68lCXzuPx\ndeQAmEwNtqjrh74DtM+Ud0ulb//Ixjxo1q3rYKu+aaexSramuee6qJta2rjrB4l8\nB/bU+j1mDf9XQQfSjo9jRnp4hiTFdBl2k+lZzqE2L/rhu6EMjA2IhAq/7xA2MbLo\n9cObVUin6lfoo5+JKRgT9Fp2xEgDOit+2EA/S6oUfPNeLSVUqmXOSWlXlwlb9Nxr\nAgMBAAGjYTBfMF0GCCsGAQUFBwEBBFEwTzAjBggrBgEFBQcwAYYXaHR0cDovL29j\nc3Aubm9kZWpzLm9yZy8wKAYIKwYBBQUHMAKGHGh0dHA6Ly9jYS5ub2RlanMub3Jn\nL2NhLmNlcnQwDQYJKoZIhvcNAQELBQADggEBAMM0mBBjLMt9pYXePtUeNO0VTw9y\nFWCM8nAcAO2kRNwkJwcsispNpkcsHZ5o8Xf5mpCotdvziEWG1hyxwU6nAWyNOLcN\nG0a0KUfbMO3B6ZYe1GwPDjXaQnv75SkAdxgX5zOzca3xnhITcjUUGjQ0fbDfwFV5\nix8mnzvfXjDONdEznVa7PFcN6QliFUMwR/h8pCRHtE5+a10OSPeJSrGG+FtrGnRW\nG1IJUv6oiGF/MvWCr84REVgc1j78xomGANJIu2hN7bnD1nEMON6em8IfnDOUtynV\n9wfWTqiQYD5Zifj6WcGa0aAHMuetyFG4lIfMAHmd3gaKpks7j9l26LwRPvI=\n-----END CERTIFICATE-----\n";
+const foreignCertFixture="-----BEGIN CERTIFICATE-----\nMIIDgzCCAmsCFF3cqhUsBYLNh3bCVatENxZcoY7rMA0GCSqGSIb3DQEBCwUAMH0x\nCzAJBgNVBAYTAlVTMQswCQYDVQQIDAJDQTELMAkGA1UEBwwCU0YxDzANBgNVBAoM\nBkpveWVudDEQMA4GA1UECwwHTm9kZS5qczEPMA0GA1UEAwwGYWdlbnQyMSAwHgYJ\nKoZIhvcNAQkBFhFyeUB0aW55Y2xvdWRzLm9yZzAgFw0yMjA5MDMxNDQ2NTFaGA8y\nMjk2MDYxNzE0NDY1MVowfTELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAkNBMQswCQYD\nVQQHDAJTRjEPMA0GA1UECgwGSm95ZW50MRAwDgYDVQQLDAdOb2RlLmpzMQ8wDQYD\nVQQDDAZhZ2VudDIxIDAeBgkqhkiG9w0BCQEWEXJ5QHRpbnljbG91ZHMub3JnMIIB\nIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvqt/4KDehQLLDH+I2KXOxg4G\nWfNBISWmKlExPBfz9i1LY/rwoRwryv3Lpr40M05Dx+Rt4LMC+If7NGvrV8hdNSOz\njW7P7R6upVdNXpeZDmHvhq+G/xv+x/Hdv3+Sdm/JC8TD2HRYcHSSWsirRbfA9eJe\nL0ADh1mJGNpWS+9FNXtbR3LRWsRwNjP1Lb39tXIsfHiWrJ/F6yAhWOU+ZZvvjazp\nbZX7Kes0lxVtyWCzLFpnzYa/gajGLdGJwTrfKXsSz2wk6szKlbO0mzX0aHviPRPT\nftUVs91qORJ8tkAU4u78bpV0eCM8tVJh/N/oSm7ysLUjxhJrfNxHmmkGyaRL/QID\nAQABMA0GCSqGSIb3DQEBCwUAA4IBAQA+94z0pI0JEU1dX4bHGkhP6hwmv5tu7KlA\nR0hK33pF+boiagbySHrXW/y119VLp+o1FjuOlS4ETgAjcIjN2dDmJc0JEj6jnXyc\n4IYhRMDg4INAnmXX9bdCmpYuvhw/73cuxkdkMxH8p4O7v5HSqfpwjTEX8tWtpeMI\nIZ4+H/ddOKyvF3SO8lfrYJ7TXyypWfxzEiBuJnhZgpMG7zpZMGIzTkcN9VFTCv8d\nDCW0Lr2Ix/GY7nf/R9zDFnEZTW6IIkRp9UsUdOrgqgfSxp/C48foFv7gqMO/9PD8\nE8uE8986AFd5cK67imYPspHXv5UycySifwsSixi0hI9lDZqUIoWH\n-----END CERTIFICATE-----\n";
+
+describe("fresh helper owned certificate identity", () => {
+  const der=(pem:string)=>Buffer.from(pem.replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s/g,""),"base64");
+  const owned=der(ownedCertFixture),foreign=der(foreignCertFixture);
+  const pem=(bytes:Buffer)=>"-----BEGIN CERTIFICATE-----\n"+bytes.toString("base64").match(/.{1,64}/g)!.join("\n")+"\n-----END CERTIFICATE-----";
+  const group=(prefix="Signer #1",bytes=owned)=>[
+    prefix+" certificate DN: fixture-private-value",
+    prefix+" certificate SHA-256 digest: ignored-informational-value",
+    prefix+" certificate SHA-1 digest: ignored-informational-value",
+    prefix+" certificate MD5 digest: ignored-informational-value",pem(bytes),
+  ].join("\n");
+  const range=(min:number,max:number)=>`Signer (minSdkVersion=${min}, maxSdkVersion=${max})`;
+  const ordinary=group(),ranged=group(range(28,32))+"\n"+group(range(33,2147483647));
+  it.each([ordinary,ordinary+"\n",ordinary.replaceAll("\n","\r\n"),ordinary.replaceAll("SHA-256 digest","different human metadata label")])("binds ordinary PEM DER instead of human fingerprint values", output => {
+    expect(ownedHelperCertificate(output,owned)).toMatchObject({printedCertificates:1,scope:"FRESH_ONE_ALIAS_NONROTATION_HELPER"});
+  });
+  it("checks every distinct ranged group against the same owned identity", () => {
+    const one=ownedHelperCertificate(ordinary,owned),two=ownedHelperCertificate(ranged,owned);
+    expect(two).toEqual({...one,printedCertificates:2});
+  });
+  it("supports the documented development-range header without trusting a different cert", () => {
+    expect(ownedHelperCertificate(group("Signer (minSdkVersion=33 (dev release=true), maxSdkVersion=2147483647)"),owned).printedCertificates).toBe(1);
+  });
+  it("bounds and checks eight distinct same-owned ranges", () => {
+    expect(ownedHelperCertificate(Array.from({length:8},(_,i)=>group(range(i,i))).join("\n"),owned).printedCertificates).toBe(8);
+  });
+  it.each([
+    ["missing groups",""],
+    ["unframed PEM",pem(owned)],
+    ["foreign certificate",group("Signer #1",foreign)],
+    ["foreign second range",group(range(28,32))+"\n"+group(range(33,2147483647),foreign)],
+    ["extra ordinary signer",ordinary+"\n"+group("Signer #2")],
+    ["duplicate ordinary signer",ordinary+"\n"+ordinary],
+    ["duplicate range",group(range(28,32))+"\n"+group(range(28,32))],
+    ["mixed ordinary and ranges",ordinary+"\n"+group(range(33,2147483647))],
+    ["source stamp",group("Source Stamp Signer")],
+    ["unknown header",group("Signer fixture-unknown")],
+    ["orphan marker in DN",ordinary.replace("fixture-private-value","-----BEGIN CERTIFICATE-----")],
+    ["missing PEM",ordinary.slice(0,ordinary.indexOf("-----BEGIN"))],
+    ["unfinished trailing certificate",ordinary+"\n"+group(range(28,32)).split("-----BEGIN")[0]],
+    ["interrupted metadata",ordinary.replace("-----BEGIN CERTIFICATE-----",group(range(28,32)).split("-----BEGIN")[0]+"-----BEGIN CERTIFICATE-----")],
+    ["missing metadata",ordinary.replace("Signer #1 certificate MD5 digest: ignored-informational-value\n","")],
+    ["nested PEM",ordinary.replace("-----END CERTIFICATE-----","-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----")],
+    ["missing end",ordinary.replace("-----END CERTIFICATE-----","")],
+    ["extra end",ordinary+"\n-----END CERTIFICATE-----"],
+    ["unknown PEM type",ordinary.replaceAll("CERTIFICATE","PUBLIC KEY")],
+    ["private PEM type",ordinary.replaceAll("CERTIFICATE","PRIVATE KEY")],
+    ["bad base64",ordinary.replace("-----BEGIN CERTIFICATE-----\n","-----BEGIN CERTIFICATE-----\n!\n")],
+    ["DER trailing bytes",group("Signer #1",Buffer.concat([owned,Buffer.from([0])]))],
+    ["multiple DER certificates",group("Signer #1",Buffer.concat([owned,owned]))],
+    ["orphan metadata",ordinary+"\nfixture-private-path fixture-private-environment"],
+    ["bare CR",ordinary.replace("\n","\r")],
+    ["control character",ordinary+"\u0000"],
+    ["too much output",ordinary+"x".repeat(65536)],
+    ["too many ranges",Array.from({length:9},(_,i)=>group(range(i,i))).join("\n")],
+    ["invalid range bounds",group(range(2147483647,2147483648))],
+    ["reversed range",group(range(33,28))],
+  ])("refuses %s without emitting verifier data", (_name,output) => {
+    try {ownedHelperCertificate(output,owned);throw Error("FIXTURE_EXPECTED_REFUSAL");}
+    catch(error) {
+      expect(error).toBeInstanceOf(Error);const message=(error as Error).message;
+      expect(message).toMatch(/^ANDROID_HINT_READER_CERTIFICATE_(?:EXPECTED_DER|STREAM|GROUP|PEM|IDENTITY)_REFUSED$/);
+      for(const value of ["fixture-private-value","fixture-private-path","fixture-private-environment",owned.toString("base64"),foreign.toString("base64")])expect(message).not.toContain(value);
+    }
+  });
+  it.each([Buffer.alloc(0),Buffer.alloc(16385),Buffer.from("fixture-private-value"),Buffer.concat([owned,Buffer.from([0])]),foreign])("requires complete expected owned DER", expected => {
+    expect(()=>ownedHelperCertificate(ordinary,expected)).toThrow(/^ANDROID_HINT_READER_CERTIFICATE_(?:EXPECTED_DER|IDENTITY)_REFUSED$/);
+  });
+});
+
+
+it.each(["android-helper-export-cert","android-helper-verify"])("omits %s raw streams independently of repository visibility", stage => {
+  const root=realpathSync(mkdtempSync(path.join(tmpdir(),"helper-certificate-recorder-")));
+  try {
+    const recorder=processRecorder(root);
+    recorder.observe({stage,stdout:Buffer.from("fixture-private-certificate-value"),stderr:Buffer.from("fixture-private-path fixture-private-environment"),exit:0,signal:null,timedOut:false,cancelled:false,startupFailed:false,outputLimit:false,terminationFailed:false,closed:true,durationMs:1});
+    expect(readdirSync(root)).toEqual(["process-1.json"]);
+    const metadata=JSON.parse(readFileSync(path.join(root,"process-1.json"),"utf8"));
+    expect(metadata).toMatchObject({stage,exit:0,rawRetention:"OMITTED_UI_BOUNDARY",closed:true});
+    expect(recorder.failure()).toBeNull();expect(recorder.retained(stage)).toBe(true);
+    for(const value of ["fixture-private-certificate-value","fixture-private-path","fixture-private-environment"])expect(JSON.stringify(metadata)).not.toContain(value);
+  } finally {rmSync(root,{recursive:true,force:true});}
 });

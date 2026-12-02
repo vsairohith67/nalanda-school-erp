@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -92,6 +92,43 @@ function canonicalHintXml(xml:string):string {
   return canonical.join("");
 }
 
+/** Only the freshly generated one-alias, nonrotation helper producer may use this.
+ * The CLI is not an all-history verifier. Every printed certificate is bound to
+ * the freshly exported owned alias DER; human fingerprint values grant no trust.
+ */
+export function ownedHelperCertificate(output:string, expectedDer:Buffer) {
+  const refuse=(kind:"EXPECTED_DER"|"STREAM"|"GROUP"|"PEM"|"IDENTITY"):never=>{throw Error("ANDROID_HINT_READER_CERTIFICATE_"+kind+"_REFUSED");};
+  const require=(value:unknown,kind:Parameters<typeof refuse>[0])=>{if(!value)refuse(kind);};
+  require(Buffer.isBuffer(expectedDer) && expectedDer.length>0 && expectedDer.length<=16384,"EXPECTED_DER");
+  const expected=Buffer.from(expectedDer);
+  try {require(new X509Certificate(expected).raw.equals(expected),"EXPECTED_DER");} catch {refuse("EXPECTED_DER");}
+  require(Buffer.byteLength(output,"utf8")>0 && Buffer.byteLength(output,"utf8")<=65536 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]|\r(?!\n)/.test(output),"STREAM");
+  const lines=output.replaceAll("\r\n","\n").split("\n");if(lines.at(-1)==="")lines.pop();
+  const prefixes=new Set<string>();let at=0,count=0,mode:"ordinary"|"ranged"|null=null;
+  while(at<lines.length) {
+    require(count<8,"GROUP");
+    const header=/^(Signer #1|Signer \(minSdkVersion=([0-9]{1,10})(?: \(dev release=true\))?, maxSdkVersion=([0-9]{1,10})\)) certificate DN: [^\r\n]{0,4096}$/.exec(lines[at++]);
+    require(header && !lines[at-1].includes("-----"),"GROUP");const prefix=header![1];require(!prefixes.has(prefix),"GROUP");prefixes.add(prefix);
+    if(prefix==="Signer #1"){require(mode===null && count===0,"GROUP");mode="ordinary";}
+    else {const min=Number(header![2]),max=Number(header![3]);require(mode!=="ordinary" && Number.isSafeInteger(min) && Number.isSafeInteger(max) && min<=max && max<=2147483647,"GROUP");mode="ranged";}
+    // Nonverbose printCertificate emits three informational certificate fields.
+    // Their spelling/values are not identity; interrupted/foreign groups refuse.
+    for(let i=0;i<3;i++) {const line=lines[at++];require(typeof line==="string" && line.length<=8192 && line.startsWith(prefix+" certificate ") && !line.startsWith(prefix+" certificate DN:") && !line.includes("-----"),"GROUP");}
+    require(lines[at++]==="-----BEGIN CERTIFICATE-----","PEM");const encodedLines:string[]=[];
+    while(at<lines.length && lines[at]!=="-----END CERTIFICATE-----") {
+      const line=lines[at++];require(/^[A-Za-z0-9+/]{1,64}={0,2}$/.test(line) && line.length<=64,"PEM");encodedLines.push(line);
+    }
+    require(at<lines.length && lines[at++]==="-----END CERTIFICATE-----" && encodedLines.length>0,"PEM");
+    require(encodedLines.slice(0,-1).every(line=>line.length===64 && !line.includes("=")),"PEM");
+    const encoded=encodedLines.join("");require(encoded.length<=21848,"PEM");const der=Buffer.from(encoded,"base64");
+    require(der.length>0 && der.length<=16384 && der.toString("base64")===encoded,"PEM");
+    try {require(new X509Certificate(der).raw.equals(der),"PEM");} catch {refuse("PEM");}
+    require(der.equals(expected),"IDENTITY");count++;
+  }
+  require(count>0,"GROUP");
+  return {sha256:digest(expected),printedCertificates:count,scope:"FRESH_ONE_ALIAS_NONROTATION_HELPER" as const};
+}
+
 /** APK binary-manifest readback; only this self-targeted, permission-free helper. */
 export function validateHelperManifest(output:string) {
   assert(output.length <= 32768,"ANDROID_HINT_READER_MANIFEST_REFUSED");
@@ -149,14 +186,20 @@ export async function buildHintReader(aapt:string,productMetadata:string,workspa
   await run("android-helper-align",tools.zipalign,["4",unsigned,aligned]);
   const password=randomBytes(24).toString("hex"),env={NALANDA_QA_HELPER_TEST_PASSWORD:password},key=path.join(build,"test-only.p12");
   await run("android-helper-keygen",tools.keytool,["-genkeypair","-keystore",key,"-storetype","PKCS12","-storepass:env","NALANDA_QA_HELPER_TEST_PASSWORD","-keypass:env","NALANDA_QA_HELPER_TEST_PASSWORD","-alias","synthetic-qa-only","-keyalg","RSA","-keysize","2048","-validity","2","-dname","CN=Synthetic Native QA Only","-noprompt"],env);chmodSync(key,0o600);
+  const keySha256=digest(readFileSync(ownFile(key))),expectedCert=path.join(build,"expected-cert.der");
+  assert(!existsSync(expectedCert),"ANDROID_HINT_READER_CERTIFICATE_EXPORT_REFUSED");
+  await run("android-helper-export-cert",tools.keytool,["-exportcert","-keystore",key,"-storetype","PKCS12","-storepass:env","NALANDA_QA_HELPER_TEST_PASSWORD","-alias","synthetic-qa-only","-file",expectedCert],env);
+  const expectedDer=readFileSync(ownFile(expectedCert,16384));chmodSync(expectedCert,0o600);
+  assert(digest(readFileSync(ownFile(key)))===keySha256,"ANDROID_HINT_READER_KEYSTORE_CHANGED");
   await run("android-helper-sign",tools.apksigner,["sign","--ks",key,"--ks-key-alias","synthetic-qa-only","--ks-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--key-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--out",apk,aligned],env);
-  const verification=await run("android-helper-verify",tools.apksigner,["verify","--verbose","--print-certs",apk]);
-  const signers=[...verification.matchAll(/^Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]{64})$/gm)];assert(signers.length===1 && !/^Signer #2 /m.test(verification),"ANDROID_HINT_READER_SIGNER_REFUSED");
+  assert(digest(readFileSync(ownFile(key)))===keySha256,"ANDROID_HINT_READER_KEYSTORE_CHANGED");
+  const verification=await run("android-helper-verify",tools.apksigner,["verify","--print-certs-pem",apk]);
+  const ownedCertificate=ownedHelperCertificate(verification,expectedDer);
   validateHelperManifest(await run("android-helper-metadata",tools.aapt,["dump","xmltree",apk,"AndroidManifest.xml"]));
   ownFile(apk);const sha256=digest(readFileSync(apk));
   const source=execFileSync("git",["rev-parse","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim(),tree=execFileSync("git",["show","-s","--format=%T","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim();
   const sdkJars=Object.fromEntries(["d8.jar","apksigner.jar"].map(name=>[name,digest(readFileSync(ownFile(path.join(toolDir,"lib",name),100000000)))]));
-  const receipt={classification:"TEST_ONLY_HELPER_NOT_PRODUCT_OR_PRODUCTION_TRUST",source,tree,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,sources,tools:Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,digest(readFileSync(file))])),sdkJars,platformJarSha256:digest(readFileSync(androidJar)),compileSdk:Number(compile[0][1]),javac:version,apkSha256:sha256,certificateSha256:signers[0][1].toLowerCase()};
+  const receipt={classification:"TEST_ONLY_HELPER_NOT_PRODUCT_OR_PRODUCTION_TRUST",source,tree,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,sources,tools:Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,digest(readFileSync(file))])),sdkJars,platformJarSha256:digest(readFileSync(androidJar)),compileSdk:Number(compile[0][1]),javac:version,apkSha256:sha256,certificateSha256:ownedCertificate.sha256,certificateOwnership:ownedCertificate.scope,printedCertificates:ownedCertificate.printedCertificates};
   writeFileSync(path.join(output,"hint-reader-build-private.json"),JSON.stringify(receipt),{flag:"wx",mode:0o600});
   return {apk,sha256};
 }
