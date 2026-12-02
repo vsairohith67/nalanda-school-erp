@@ -45,6 +45,15 @@ function androidUnlockView(display: readonly UiNode[]) {
   const observedErrorCategory = errors.size > 1 || (busyObserved && errors.size > 0) ? "AMBIGUOUS" : errors.size === 1 ? [...errors][0] : "UNKNOWN";
   return {busyObserved, observedErrorCategory};
 }
+// A queue count is one complete static label in the same fresh tree as its heading.
+// Never join nodes, parse private text as a number, or expose the count itself.
+export function androidQueueCount(tree: readonly UiNode[]): "UNKNOWN"|"ZERO"|"NONZERO"|"AMBIGUOUS" {
+  const readable = tree.filter(n => n.package === "com.nalandaps.erp" && ["android.widget.TextView", "android.view.View"].includes(n.class) && n.editable !== "true" && n.password !== "true");
+  const labels = readable.flatMap(n => [n.text, n["content-desc"]]).filter((value): value is string => typeof value === "string");
+  if (!labels.includes("Recent drafts")) return "UNKNOWN";
+  const counts = new Set(labels.filter(value => /^(?:0|[1-9][0-9]*) items$/.test(value)));
+  return counts.size === 0 ? "UNKNOWN" : counts.size > 1 ? "AMBIGUOUS" : counts.has("0 items") ? "ZERO" : "NONZERO";
+}
 export function androidState(tree: readonly UiNode[]) {
   const own = tree.filter(n => n.package === "com.nalandaps.erp");
   // Input text/content descriptions can contain credentials, even if they resemble a known label.
@@ -54,9 +63,10 @@ export function androidState(tree: readonly UiNode[]) {
     const rows = display.filter(n => matches(n, label));
     return [key, {count: bound(rows.length), actionable: bound(rows.filter(n => n.clickable === "true").length), enabled: bound(rows.filter(n => n.enabled === "true").length)}];
   }));
-  const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
+  const queueCount = androidQueueCount(tree);
+  const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, key === "EMPTY_QUEUE" ? queueCount === "ZERO" : display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
   const appUi={nodes:bound(own.length),webViews:bound(own.filter(n=>n.class==="android.webkit.WebView").length),editableFields:bound(own.filter(n=>n.class==="android.widget.EditText").length),focusedEditableFields:bound(own.filter(n=>n.class==="android.widget.EditText"&&n.focused==="true").length)};
-  return {controls, states, appUi, unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
+  return {controls, states, appUi, queueCount, unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
 }
 
 const processCauses = new Set(["CHILD_STARTUP_FAILED", "CHILD_GROUP_UNRECONCILED", "CHILD_TIMEOUT", "CHILD_CANCELLED", "CHILD_OUTPUT_LIMIT", "CHILD_EXIT_FAILED", "PRIVATE_RETENTION_FAILED"]);

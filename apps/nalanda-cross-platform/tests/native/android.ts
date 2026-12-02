@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
-import { androidState, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
+import { androidState, androidQueueCount, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
 type AcquisitionFailure = {predicate:string;cause:string;kind:string;child:ReturnType<typeof processMetadata>|null};
 type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null};
@@ -100,7 +100,7 @@ export class Android {
     if(observed.successfulTrees===0 && observed.acquisitionFailures>0)throw Error("ANDROID_UI_ACQUISITION_EXHAUSTED");
     throw Error("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");
   }
-  has(tree: UiNode[], text: string) { return tree.some(n => n.package === appId && (n.text?.includes(text) || n["content-desc"]?.includes(text))); }
+  has(tree: UiNode[], text: string) { return text === "0 items" ? androidQueueCount(tree) === "ZERO" : tree.some(n => n.package === appId && (n.text?.includes(text) || n["content-desc"]?.includes(text))); }
   async text(text: string) {const predicate=`STATE_${stateKey(text)}_WAIT`;return this.step(predicate,()=>this.wait(t => this.has(t, text),predicate));}
   async tap(label: string) {
     const key=controlKey(label);

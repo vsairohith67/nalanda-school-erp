@@ -23,7 +23,7 @@ const observation=(stage="android-ui-command"):ProducerProcessObservation=>({sta
 const excluded=(value:unknown)=>{const json=JSON.stringify(value);for(const content of [secret,pin,hostPath,"<hierarchy","unknownField","stdoutSha256","stderrSha256","stdoutBytes","stderrBytes"])expect(json).not.toContain(content);};
 
 it("projects app-only known states without password text, foreign apps or unknown fields",()=>{
- const state=androidState([row("Unlock app",{clickable:"true",enabled:"false"}),row("Workspace",{class:"android.widget.EditText",password:"true",unknownField:secret}),row("0 items"),row("Offline"),row("You are offline."),row(secret),row(pin),{...row("Network available"),package:"foreign.notifications"}]);
+ const state=androidState([row("Unlock app",{clickable:"true",enabled:"false"}),row("Workspace",{class:"android.widget.EditText",password:"true",unknownField:secret}),row("Recent drafts"),row("0 items"),row("Offline"),row("You are offline."),row(secret),row(pin),{...row("Network available"),package:"foreign.notifications"}]);
  expect(state.controls.UNLOCK).toEqual({count:1,actionable:1,enabled:0});expect(state.controls.WORKSPACE.count).toBe(0);expect(state.passwordFields).toBe(1);expect(state.network).toBe("OFFLINE");expect(state.states.EMPTY_QUEUE).toBe(true);excluded(state);
  expect(androidState([row("Network available"),row("Offline")]).network).toBe("UNKNOWN");
  expect(androidState(Array.from({length:1002},()=>row("Unlock app"))).controls.UNLOCK.count).toBe(1000);
@@ -273,8 +273,8 @@ it.each([
   (condition==="PIN_UNIQUE"?"":`<node package="${appId}" class="android.widget.EditText" password="true" bounds="[0,0][10,10]" text="${pin}"/>`)+
   (condition==="UNLOCK_MISSING"?"":`<node package="${appId}" text="Unlock app" clickable="true" enabled="${condition==="UNLOCK_DISABLED"?"false":"true"}" bounds="[20,0][30,10]"/>`)+
   (condition==="WORKSPACE_MISSING"?"":`<node package="${appId}" text="Workspace" clickable="true" enabled="true" bounds="[40,0][50,10]"/>`)+
-  (condition==="RECENT_MISSING"?"":`<node package="${appId}" text="Recent drafts"/>`)+
-  (condition==="QUEUE_MISSING"?"":`<node package="${appId}" text="0 items"/>`)+
+  (condition==="RECENT_MISSING"?"":`<node package="${appId}" class="android.widget.TextView" text="Recent drafts"/>`)+
+  (condition==="QUEUE_MISSING"?"":`<node package="${appId}" class="android.widget.TextView" text="0 items"/>`)+
   (condition==="BANNER_MISSING"?"":`<node package="${appId}" text="No remote server is configured."/>`)+"</hierarchy>";
  a.run=async args=>{
   if(args.includes("cat"))return xml();

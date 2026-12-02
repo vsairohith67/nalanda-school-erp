@@ -275,7 +275,7 @@ export function App() {
             </article>
 
             <article className="panel queue-panel">
-              <div className="panel-title"><div><p className="eyebrow">SYNC QUEUE</p><h2>Recent drafts</h2></div><span>{drafts.length} items</span></div>
+              <div className="panel-title"><div><p className="eyebrow">SYNC QUEUE</p><h2>Recent drafts</h2></div><span>{`${drafts.length} items`}</span></div>
               <div className="draft-list">{drafts.map((draft) => <div className="draft-row" key={draft.id}><span className={`state-dot ${draft.state.toLowerCase()}`} /><div className="draft-copy"><strong>{draft.summary}</strong><span>{draft.type.replaceAll("_", " ")} · {syncGuidance(draft.state)}</span></div><div className="draft-amount"><strong>{formatCurrency(draft.amountPaise)}</strong><button onClick={() => void stageSync(draft.id)} disabled={draft.state === "SYNCED" || draft.state === "SYNCING"}>{draft.state === "DRAFT_SAVED_LOCALLY" ? "Queue" : draft.state.replaceAll("_", " ")}</button></div></div>)}</div>
             </article>
           </section>

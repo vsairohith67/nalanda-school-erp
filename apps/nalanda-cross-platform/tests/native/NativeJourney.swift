@@ -5,7 +5,7 @@ final class NativeJourney: XCTestCase {
     let app = XCUIApplication(bundleIdentifier: "com.nalandaps.erp")
     let pin = String(Int.random(in: 10000000...99999999))
     func text(_ value: String) -> XCUIElement {
-        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", value)).firstMatch
+        app.staticTexts.matching(NSPredicate(format: value == "0 items" ? "label == %@" : "label CONTAINS %@", value)).firstMatch
     }
     func require(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(text(value).waitForExistence(timeout: 30), "Expected native state: \(value)", file: file, line: line)
