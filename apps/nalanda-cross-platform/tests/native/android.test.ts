@@ -99,3 +99,22 @@ it.each(["duplicate","foreign","wrong class"])("keeps PIN field package/class/pa
  const pin=fieldNode({password:"true",text:"12345678"});const tree=condition==="duplicate"?[pin,pin]:[{...pin,...(condition==="foreign"?{package:"foreign.app"}:{class:"android.widget.TextView"})}];const {adapter,calls}=fieldAdapter(tree);
  await expect(adapter.input("12345678",true)).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);expect(JSON.stringify(androidState(tree))).not.toContain("12345678");
 });
+
+// API35 AOSP dump omits hint; these counts diagnose channels, NEVER select text.
+it("observes missing hint channels and source-known text resemblance without accepting typed identity",async()=>{
+ const tree=[fieldNode({text:"Student, vendor or purpose","content-desc":""})];const projected=androidState(tree);
+ expect(projected.inputChannels).toEqual({fields:1,text:{attributes:1,nonempty:1},description:{attributes:1,nonempty:0},hint:{attributes:0,nonempty:0}});
+ expect(projected.inputMatches.DRAFT_PURPOSE).toMatchObject({matches:0,category:"NONE",textResemblance:1});
+ const {adapter,calls}=fieldAdapter(tree);await expect(adapter.input("Synthetic purpose",false,"Student, vendor or purpose")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);
+});
+it("keeps private unknown text out of resemblance and every projected value",()=>{
+ const projected=androidState([fieldNode({text:privateFieldValue,hint:privateFieldValue,"content-desc":privateFieldValue})]);
+ for(const row of Object.values(projected.inputMatches))expect(row).toMatchObject({matches:0,textResemblance:0});expect(JSON.stringify(projected)).not.toContain(privateFieldValue);
+});
+it("excludes password and foreign fields before reading channel values",()=>{
+ const password=fieldNode({password:"true"}),foreign=fieldNode({package:"foreign.app"});for(const node of [password,foreign])for(const key of ["text","hint","content-desc"])Object.defineProperty(node,key,{get:()=>{throw Error("PRIVATE_FIELD_READ");},enumerable:true});
+ expect(androidState([password,foreign]).inputChannels).toEqual({fields:0,text:{attributes:0,nonempty:0},description:{attributes:0,nonempty:0},hint:{attributes:0,nonempty:0}});
+});
+it("bounds all channel and source-resemblance counts without exposing field text",()=>{
+ const projected=androidState(Array.from({length:1002},()=>fieldNode({text:"0.00"})));expect(projected.inputChannels.fields).toBe(1000);expect(projected.inputChannels.text).toEqual({attributes:1000,nonempty:1000});expect(projected.inputMatches.DRAFT_AMOUNT.textResemblance).toBe(1000);expect(projected.inputMatches.DRAFT_AMOUNT.matches).toBe(0);
+});

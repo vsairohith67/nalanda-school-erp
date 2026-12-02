@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { producerProcess, type ProducerProcessObservation } from "../../../../scripts/portable/producer-process";
 import { Android, appId, journey } from "./android";
-import { appleBuild, appleScenarioMarkers, appleCause, appleDeviceQuerySupport, childCause, processMetadata, androidCause, androidInstallCodes, androidInstallProjection, nativeIdentity, nativeVersions, swiftSource, appleProjectSource, type PublicSource, type AppleInputBinding } from "./diagnostics";
+import { appleBuild, appleScenarioMarkers, appleJourneyDiagnostic, appleCause, appleDeviceQuerySupport, childCause, processMetadata, androidCause, androidInstallCodes, androidInstallProjection, nativeIdentity, nativeVersions, swiftSource, appleProjectSource, type PublicSource, type AppleInputBinding } from "./diagnostics";
 import { assertProtectedNativeCapture, assertNonblankNativeCapture } from "../../../../scripts/qa-ux-native-screen-content";
 
 const scenarios = ["A-clean-launch", "B-invalid-pin", "C-local-vault-empty", "D-explicit-lock-and-os-background", "E-cold-restart-wrong-pin", "F-remote-reference-draft-refusal", "G-reset-cancel-confirm", "H-platform-accessibility-layout"];
@@ -152,6 +152,7 @@ export function processRecorder(output: string, publicSource?:PublicSource) {
   const retained=new Map<string,boolean>();
   const builds=new Map<string,ReturnType<typeof appleBuild>>();
   const journeys=new Map<string,ReturnType<typeof appleScenarioMarkers>>();
+  const journeyDiagnostics=new Map<string,ReturnType<typeof appleJourneyDiagnostic>>();
   let installation:ReturnType<typeof androidInstallProjection>|null=null;
   let deviceQuerySupported:boolean|null=null;
   let unreconciled=false;
@@ -169,7 +170,7 @@ export function processRecorder(output: string, publicSource?:PublicSource) {
     if(r.stage==="android-install")installation=androidInstallProjection(r.stdout,r.stderr);
     if(r.stage==="ios-device-query-support")deviceQuerySupported=cause===null && appleDeviceQuerySupport(r.stdout,r.stderr);
     if(r.stage==="ios-build-ui-runner" && publicSource)builds.set(r.stage,appleBuild(r.stdout,r.stderr,publicSource));
-    if(r.stage==="ios-real-ui-journey")journeys.set(r.stage,appleScenarioMarkers(r.stdout,r.stderr,cause===null));
+    if(r.stage==="ios-real-ui-journey"){journeys.set(r.stage,appleScenarioMarkers(r.stdout,r.stderr,cause===null));if(publicSource)journeyDiagnostics.set(r.stage,appleJourneyDiagnostic(r.stdout,r.stderr,publicSource,cause===null));}
     const stem=path.join(output,`process-${sequence}`);
     try {
       const omit=r.stage==="android-ui-command";
@@ -179,7 +180,7 @@ export function processRecorder(output: string, publicSource?:PublicSource) {
       retained.set(r.stage,true);
     } catch {failure={stage:r.stage,cause:"PRIVATE_RETENTION_FAILED"};throw Error("NATIVE_PRIVATE_PROCESS_RETENTION_FAILED");}
   };
-  return {observe,failure:()=>failure,outcome:(stage:string)=>outcomes.get(stage),retained:(stage:string)=>retained.get(stage)===true,build:(stage:string)=>builds.get(stage),journey:(stage:string)=>journeys.get(stage),installation:()=>installation,deviceQuerySupported:()=>deviceQuerySupported,latest:()=>latest,unreconciled:()=>unreconciled};
+  return {observe,failure:()=>failure,outcome:(stage:string)=>outcomes.get(stage),retained:(stage:string)=>retained.get(stage)===true,build:(stage:string)=>builds.get(stage),journey:(stage:string)=>journeys.get(stage),journeyDiagnostic:(stage:string)=>journeyDiagnostics.get(stage),installation:()=>installation,deviceQuerySupported:()=>deviceQuerySupported,latest:()=>latest,unreconciled:()=>unreconciled};
 }
 export function ownedSimulatorId(value:string) {
   assert(/^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$/.test(value),"IOS_OWNED_TARGET_ID_INVALID");return value;
@@ -317,7 +318,7 @@ export async function main(args: string[]) {
       else if(serial) {const settled=await cleanupAppleTarget((stage,args,timeout)=>run(stage,tool,args,timeout),serial,runtime.identifier,ownedName,observations.unreconciled);cleanup=settled.status;cleanupFailure={...settled,shutdownProcess:observations.outcome("ios-owned-shutdown")??null,deleteProcess:observations.outcome("ios-owned-delete")??null,lastProcess:observations.latest()};}
       else {cleanup="UNRECONCILED";cleanupFailure={cause:"IOS_CREATED_TARGET_OWNERSHIP_UNVERIFIED",operations:"NOT_EXECUTED_WITH_UNVERIFIED_TARGET"};}
       const retention=retainNativeEvidence(output,{source,platform,profile:"NO_REMOTE_SERVER_CONFIGURED",packageHash,copiedHash,target:serial,runtime,deviceType,tools:{toolSha256:hash(tool),metadataToolSha256:hash(metadataTool),toolVersion,xcodeVersion},started,ended:new Date().toISOString(),exit:success&&cleanup==="VERIFIED"?0:1,assertions:observations.journey("ios-real-ui-journey")?.scenarios??[],processes,errorCode,terminal,cleanup,cleanupFailure,authenticated:false,physical:false},success,cleanup);
-      emit({platform,targetKind:o["--target-kind"],...retention,identity:identity(packageHash),versions:nativeVersions(toolVersion,xcodeVersion,runtime.version),environment:appleEnvironment,setup,scenarios:observations.journey("ios-real-ui-journey")?.scenarios??[],scenarioEvidence:observations.journey("ios-real-ui-journey")?.status??"NOT_EXECUTED",cleanup,cleanupFailure,failure:terminal,observedChildFailure:originalProcessFailure,appInput,build:observations.build("ios-build-ui-runner")??null,buildProcess:observations.outcome("ios-build-ui-runner")??null,authenticated:false,physical:false});
+      emit({platform,targetKind:o["--target-kind"],...retention,identity:identity(packageHash),versions:nativeVersions(toolVersion,xcodeVersion,runtime.version),environment:appleEnvironment,setup,scenarios:observations.journey("ios-real-ui-journey")?.scenarios??[],scenarioEvidence:observations.journey("ios-real-ui-journey")?.status??"NOT_EXECUTED",journeyDiagnostic:observations.journeyDiagnostic("ios-real-ui-journey")??null,cleanup,cleanupFailure,failure:terminal,observedChildFailure:originalProcessFailure,appInput,build:observations.build("ios-build-ui-runner")??null,buildProcess:observations.outcome("ios-build-ui-runner")??null,authenticated:false,physical:false});
       assert(retention.evidenceRetention==="LOCAL_PRIVATE","NATIVE_PRIVATE_OUTPUT_WRITE_FAILED");
     }
     assert(success&&cleanup==="VERIFIED","NATIVE_EXECUTION_OR_CLEANUP_FAILED");

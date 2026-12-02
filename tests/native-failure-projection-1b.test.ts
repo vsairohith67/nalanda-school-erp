@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import {afterAll,afterEach,expect,it,vi} from "vitest";
 import {Android,appId,journey} from "@/apps/nalanda-cross-platform/tests/native/android";
-import {androidCause,androidState,androidInstallProjection,appleBuild,appleScenarioMarkers,appleDeviceQuerySupport,nativeIdentity,nativeScenarios,nativeVersions,processMetadata,swiftSource,appleProjectSource,type PublicSource} from "@/apps/nalanda-cross-platform/tests/native/diagnostics";
+import {appleJourneyDiagnostic,androidCause,androidState,androidInstallProjection,appleBuild,appleScenarioMarkers,appleDeviceQuerySupport,nativeIdentity,nativeScenarios,nativeVersions,processMetadata,swiftSource,appleProjectSource,type PublicSource} from "@/apps/nalanda-cross-platform/tests/native/diagnostics";
 import {appleInputBindings,processRecorder,ownedSimulatorId,retainNativeEvidence,androidSetupEvidence,installReadyAndroid,selectAppleTarget,appleOwnedState,appleDeviceQuery,appleQueriedOwnedState,appleSetupEvidence,appleAvailableRuntimes,verifyAppleAppearance,cleanupAppleTarget} from "@/apps/nalanda-cross-platform/tests/native/execute";
 import {producerProcess,type ProducerProcessObservation} from "@/scripts/portable/producer-process";
 const root=mkdtempSync(path.join(os.tmpdir(),"native-projection-r2-"));
@@ -596,4 +596,55 @@ it("handles unavailable controller capture and nonstandard error objects without
  for(const error of [new Error(secret),{code:pin,path:hostPath,spawnargs:[secret]},null]){
   const actual=appleControllerDiagnostic({error,status:null,signal:null,stderr:null},5000);expect(actual).toMatchObject({errorCode:"UNKNOWN",markerProtocol:"UNAVAILABLE",knownMarkerCount:0,shellEntered:false});excluded(actual);
  }
+});
+
+// UNIT_OR_CONTRACT: finite synthetic log grammars, never XCTest/device evidence.
+const aBegin="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch";
+const swiftAssertion=(message:string,line=20,filename=source.absolutePath)=>filename+":"+line+": error: -[NativeJourney.NativeJourney testNoRemoteJourney] : "+message;
+const journeyDiagnostic=(out:string,err="",passed=false,binding:PublicSource=source)=>appleJourneyDiagnostic(streams(out),streams(err),binding,passed);
+it.each([["Welcome back","LOCKED"],["NO REMOTE SERVER CONFIGURED","NO_REMOTE_PROFILE"],["App 0.1.0","VERSION"]])("projects only source-bound A expected state %s",(label,state)=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: "+label));expect(actual.stdout.firstKnownDiagnostic).toEqual({category:"XCTEST_EXPECTED_STATE_NOT_FOUND",context:"A-clean-launch",state,sourceBound:true});excluded(actual);
+});
+it.each([["XCTAssertTrue failed - "+secret,"XCTEST_ASSERT_TRUE"],["XCTAssertFalse failed - "+pin,"XCTEST_ASSERT_FALSE"],["Failed to launch com.nalandaps.erp: "+hostPath+" "+secret,"XCUI_APP_LAUNCH_MARKER"],["Failed to get matching snapshot: "+pin,"XCUI_SNAPSHOT_MARKER"]])("classifies fixed source-bound XCTest grammar without its payload",(message,category)=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion(message));expect(actual.stdout.firstKnownDiagnostic).toMatchObject({category,state:"UNKNOWN",sourceBound:true});excluded(actual);
+});
+it.each([["XCTestErrorDomain","FRAMEWORK_XCTEST_ERROR"],["IDELaunchErrorDomain","FRAMEWORK_IDE_LAUNCH_ERROR"],["FBSOpenApplicationServiceErrorDomain","FRAMEWORK_OPEN_APPLICATION_ERROR"],["RBSRequestErrorDomain","FRAMEWORK_RUNNINGBOARD_ERROR"]])("projects fixed framework domain %s without codes or UserInfo",(domain,category)=>{
+ const actual=journeyDiagnostic(aBegin+"\n2026-12-02 19:00:00.000 xcodebuild[123:456] Error Domain="+domain+" Code=12 UserInfo="+hostPath+" "+secret+" "+pin);expect(actual.stdout.firstKnownDiagnostic).toEqual({category,context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});excluded(actual);
+});
+it("keeps first-known diagnostic ordering per stream and never invents stderr A context",()=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back"),swiftAssertion("XCTAssertTrue failed - Expected native state: App 0.1.0"));expect(actual.ordering).toBe("PER_STREAM_ONLY");expect(actual.scenarioObservation).toBe("A-clean-launch");expect(actual.stderr.firstKnownDiagnostic).toEqual({category:"XCTEST_ASSERT_TRUE",context:"UNKNOWN",state:"UNKNOWN",sourceBound:true});excluded(actual);
+});
+it.each(["foreign path","line zero","line outside source","different method","private prefix","unknown framework","long code"])("retains UNKNOWN for %s",condition=>{
+ const raw=condition==="foreign path"?swiftAssertion("XCTAssertTrue failed",20,hostPath+"/foreign.swift"):condition==="line zero"?swiftAssertion("XCTAssertTrue failed",0):condition==="line outside source"?swiftAssertion("XCTAssertTrue failed",source.lineCount+1):condition==="different method"?swiftAssertion("XCTAssertTrue failed").replace("testNoRemoteJourney","testPrivate"):condition==="private prefix"?secret+swiftAssertion("XCTAssertTrue failed"):condition==="unknown framework"?"Error Domain="+secret+" Code=12":"Error Domain=XCTestErrorDomain Code="+pin;
+ const actual=journeyDiagnostic(aBegin+"\n"+raw);expect(actual.status).toBe("UNKNOWN");expect(actual.stdout.firstKnownDiagnostic).toBe(null);excluded(actual);
+});
+it.each(["NALANDA_NATIVE_SCENARIO:BEGIN:B-invalid-pin",aBegin+"\n"+aBegin,aBegin+"\nNALANDA_NATIVE_SCENARIO:PASS:A-clean-launch"])("does not assign A state from invalid or completed marker context: %s",marker=>{
+ const actual=journeyDiagnostic(marker+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back"));expect(actual.stdout.firstKnownDiagnostic).toMatchObject({category:"XCTEST_ASSERT_TRUE",context:"UNKNOWN",state:"UNKNOWN"});excluded(actual);
+});
+it("leaves A state unknown for an unrecognized display string and for cross-stream markers",()=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: "+secret));expect(actual.stdout.firstKnownDiagnostic).toMatchObject({category:"XCTEST_ASSERT_TRUE",state:"UNKNOWN"});excluded(actual);
+ const mixed=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back"),"NALANDA_NATIVE_SCENARIO:BEGIN:B-invalid-pin");expect(mixed.protocolStatus).toBe("UNAVAILABLE_CROSS_STREAM_ORDER");expect(mixed.stdout.firstKnownDiagnostic?.state).toBe("UNKNOWN");excluded(mixed);
+});
+it("does not diagnose a passed process or decode out-of-contract output",()=>{
+ const passed=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed"),"",true);expect(passed.status).toBe("NOT_APPLICABLE_PROCESS_PASSED");expect(passed.stdout.firstKnownDiagnostic).toBe(null);excluded(passed);
+ const oversized={length:64*1024*1024+1,toString:()=>{throw Error("UNBOUNDED_DECODE");}} as unknown as Buffer;expect(appleJourneyDiagnostic(oversized,Buffer.alloc(0),source,false).status).toBe("UNAVAILABLE_OUTPUT_LIMIT");
+});
+it.each([{...source,relativePath:"unapproved.swift"},{...source,lineCount:0},{...source,absolutePath:source.absolutePath+"\n"+secret}])("requires the validated public Swift binding before classifying",binding=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed"),"",false,binding as PublicSource);expect(actual.status).toBe("UNKNOWN_SOURCE_BINDING");expect(actual.stdout.firstKnownDiagnostic).toBe(null);excluded(actual);
+});
+it("wires the finite failed-journey diagnostic into the actual recorder while keeping raw buffers private",()=>{
+ const output=path.join(root,"finite-ios-journey-diagnostic");mkdirSync(output);const recorder=processRecorder(output,source);recorder.observe({...observation("ios-real-ui-journey"),exit:65,stdout:streams(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back")),stderr:streams(secret+" "+hostPath+" "+pin)});
+ const actual=recorder.journeyDiagnostic("ios-real-ui-journey");expect(actual?.stdout.firstKnownDiagnostic).toMatchObject({category:"XCTEST_EXPECTED_STATE_NOT_FOUND",state:"LOCKED"});expect(recorder.failure()).toMatchObject({stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"});expect(recorder.journey("ios-real-ui-journey")?.scenarios).toEqual([{scenario:"A-clean-launch",assertion:"NOT_COMPLETED"}]);excluded(actual);
+ const other=path.join(root,"finite-ios-other-stage");mkdirSync(other);const noBinding=processRecorder(other);noBinding.observe(observation("ios-real-ui-journey"));expect(noBinding.journeyDiagnostic("ios-real-ui-journey")).toBeUndefined();
+});
+
+it.each([
+ ["xcodebuild launch","xcodebuild: error: Failed to launch com.nalandaps.erp: "+secret+" "+hostPath,"FRAMEWORK_APP_LAUNCH_MARKER"],
+ ["XCUI launch","UI Testing Failure: Failed to launch com.nalandaps.erp","FRAMEWORK_APP_LAUNCH_MARKER"],
+ ["fixed case failure","Test Case '-[NativeJourney.NativeJourney testNoRemoteJourney]' failed (12.34 seconds).","XCTEST_CASE_FAILED_MARKER"],
+ ["foreign launch target","xcodebuild: error: Failed to launch foreign.app: "+secret,null],
+ ["foreign test case","Test Case '-[Other.Other testPrivate]' failed (12.34 seconds).",null],
+ ["quoted framework error",secret+" Error Domain=XCTestErrorDomain Code=12",null],
+])("recognizes only the fixed framework grammar for %s",(_label,line,category)=>{
+ const actual=journeyDiagnostic(aBegin+"\n"+line);if(category===null){expect(actual.status).toBe("UNKNOWN");expect(actual.stdout.firstKnownDiagnostic).toBe(null);}else expect(actual.stdout.firstKnownDiagnostic).toEqual({category,context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});excluded(actual);
 });

@@ -59,6 +59,13 @@ export function androidInputFields(tree: readonly UiNode[], kind: AndroidInputKi
   if(rows.some(row=>{const kinds=androidInputConflictKinds(row.node);return kinds.length>1 && kinds.includes(kind);}))return [];
   return rows.filter(row=>row.identities.length===1 && row.identities[0]===kind).map(row=>row.node);
 }
+// Channel presence and exact source-known resemblance are observations only.
+// Editable text never enters androidInputIdentities or selector decisions.
+function androidInputChannels(tree: readonly UiNode[]) {
+  const rows=androidNamedInputRows(tree);
+  const channel=(key:string)=>({attributes:bound(rows.filter(n=>Object.hasOwn(n,key)).length),nonempty:bound(rows.filter(n=>typeof n[key]==="string" && n[key].length>0).length)});
+  return {fields:bound(rows.length),text:channel("text"),description:channel("content-desc"),hint:channel("hint")};
+}
 function androidInputMatches(tree: readonly UiNode[]) {
   const rows=androidNamedInputRows(tree);
   return Object.fromEntries((Object.keys(androidInputCatalog) as AndroidInputKind[]).map(kind=>{
@@ -66,7 +73,8 @@ function androidInputMatches(tree: readonly UiNode[]) {
     const conflicts=rows.filter(n=>{const kinds=androidInputConflictKinds(n);return kinds.length>1 && kinds.includes(kind);}).length;
     const count=androidInputFields(tree,kind).length;
     const legacyPlaceholderOnly=field.placeholder===null?0:rows.filter(n=>androidInputIdentities(n).length===0 && (n["content-desc"]===field.placeholder || n.hint===field.placeholder)).length;
-    return [kind,{matches:bound(count),category:conflicts>0?"CONFLICT":count===0?"NONE":count===1?"ONE":"MULTIPLE",conflicts:bound(conflicts),legacyPlaceholderOnly:bound(legacyPlaceholderOnly)}];
+    const textResemblance=rows.filter(n=>n.text===field.name || (field.hint!==null && n.text===field.hint) || (field.placeholder!==null && n.text===field.placeholder)).length;
+    return [kind,{matches:bound(count),category:conflicts>0?"CONFLICT":count===0?"NONE":count===1?"ONE":"MULTIPLE",conflicts:bound(conflicts),legacyPlaceholderOnly:bound(legacyPlaceholderOnly),textResemblance:bound(textResemblance)}];
   }));
 }
 
@@ -115,7 +123,7 @@ export function androidState(tree: readonly UiNode[]) {
   const queueCount = androidQueueCount(tree);
   const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, key === "EMPTY_QUEUE" ? queueCount === "ZERO" : display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
   const appUi={nodes:bound(own.length),webViews:bound(own.filter(n=>n.class==="android.webkit.WebView").length),editableFields:bound(own.filter(n=>n.class==="android.widget.EditText").length),focusedEditableFields:bound(own.filter(n=>n.class==="android.widget.EditText"&&n.focused==="true").length)};
-  return {controls, states, appUi, queueCount, inputMatches:androidInputMatches(tree), unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
+  return {controls, states, appUi, queueCount, inputMatches:androidInputMatches(tree), inputChannels:androidInputChannels(tree), unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
 }
 
 const processCauses = new Set(["CHILD_STARTUP_FAILED", "CHILD_GROUP_UNRECONCILED", "CHILD_TIMEOUT", "CHILD_CANCELLED", "CHILD_OUTPUT_LIMIT", "CHILD_EXIT_FAILED", "PRIVATE_RETENTION_FAILED"]);
@@ -274,6 +282,46 @@ export function appleScenarioMarkers(stdout: Buffer, stderr: Buffer, processPass
   if (active) rows.push({scenario: nativeScenarios[next], assertion: "NOT_COMPLETED"});
   if (processPassed && (active || next !== nativeScenarios.length)) return {status: "MISSING_REQUIRED_MARKERS", scenarios: rows};
   return {status: lines.length ? "OBSERVED" : "UNAVAILABLE", scenarios: rows};
+}
+// Finite observations from the existing bounded child buffers. These are NOT a
+// process verdict or a cause replacement, and never expose raw messages/paths.
+export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:PublicSource,processPassed:boolean) {
+  type Diagnostic={category:string;context:"A-clean-launch"|"UNKNOWN";state:"LOCKED"|"NO_REMOTE_PROFILE"|"VERSION"|"UNKNOWN";sourceBound:boolean};
+  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
+  if(processPassed)return empty("NOT_APPLICABLE_PROCESS_PASSED");
+  if(stdout.length+stderr.length>64*1024*1024)return empty("UNAVAILABLE_OUTPUT_LIMIT");
+  if(source.relativePath!==swiftSource || !Number.isSafeInteger(source.lineCount) || source.lineCount<1 || source.lineCount>10000 || !/^(?:\/|[A-Za-z]:[\\/])/.test(source.absolutePath) || /[\r\n]/.test(source.absolutePath))return empty("UNKNOWN_SOURCE_BINDING");
+  const protocol=appleScenarioMarkers(stdout,stderr,false);
+  const protocolGood=protocol.status==="OBSERVED";
+  const expectedStates={LOCKED:"Welcome back",NO_REMOTE_PROFILE:"NO REMOTE SERVER CONFIGURED",VERSION:"App 0.1.0"} as const;
+  const domains={XCTestErrorDomain:"FRAMEWORK_XCTEST_ERROR",IDELaunchErrorDomain:"FRAMEWORK_IDE_LAUNCH_ERROR",FBSOpenApplicationServiceErrorDomain:"FRAMEWORK_OPEN_APPLICATION_ERROR",RBSRequestErrorDomain:"FRAMEWORK_RUNNINGBOARD_ERROR"} as const;
+  const parse=(stream:Buffer)=>{
+    let activeA=false;
+    for(const raw of stream.toString("utf8").split(/\r?\n/)) {
+      if(raw.startsWith("NALANDA_NATIVE_SCENARIO:")){activeA=protocolGood && raw==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch";continue;}
+      const context=activeA?"A-clean-launch" as const:"UNKNOWN" as const;
+      const record=(category:string,state:Diagnostic["state"]="UNKNOWN",sourceBound=false):Diagnostic=>({category,context,state,sourceBound});
+      const at=/^(.+?):([0-9]+):(?:[0-9]+:)?\s*error:\s*-\[NativeJourney\.NativeJourney testNoRemoteJourney\] : (.*)$/.exec(raw);
+      if(at && at[1]===source.absolutePath && Number(at[2])>=1 && Number(at[2])<=source.lineCount) {
+        const message=at[3];
+        if(activeA)for(const [state,label] of Object.entries(expectedStates))if(message==="XCTAssertTrue failed - Expected native state: "+label)return {firstKnownDiagnostic:record("XCTEST_EXPECTED_STATE_NOT_FOUND",state as Diagnostic["state"],true)};
+        if(/^XCTAssertTrue failed(?: - [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCTEST_ASSERT_TRUE", "UNKNOWN",true)};
+        if(/^XCTAssertFalse failed(?: - [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCTEST_ASSERT_FALSE","UNKNOWN",true)};
+        if(/^Failed to launch com\.nalandaps\.erp(?:: [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCUI_APP_LAUNCH_MARKER","UNKNOWN",true)};
+        if(/^Failed to get matching snapshot(?:: [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCUI_SNAPSHOT_MARKER","UNKNOWN",true)};
+      }
+      // Only a fixed framework prefix/target/domain escapes as an enum. Payloads,
+      // numeric codes, timestamps, process IDs and UserInfo are discarded whole.
+      const framework=raw.replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}(?:[+-][0-9]{4})? xcodebuild\[[0-9]+:[0-9]+\] /,"");
+      const domain=/^Error Domain=(XCTestErrorDomain|IDELaunchErrorDomain|FBSOpenApplicationServiceErrorDomain|RBSRequestErrorDomain) Code=-?[0-9]{1,6}(?: [^\r\n]*)?$/.exec(framework);
+      if(domain)return {firstKnownDiagnostic:record(domains[domain[1] as keyof typeof domains])};
+      if(/^(?:xcodebuild: error: |UI Testing Failure: )Failed to launch com\.nalandaps\.erp(?:: [^\r\n]*)?$/.test(framework))return {firstKnownDiagnostic:record("FRAMEWORK_APP_LAUNCH_MARKER")};
+      if(/^Test Case '-\[NativeJourney\.NativeJourney testNoRemoteJourney\]' failed \([0-9]+(?:\.[0-9]+)? seconds\)\.$/.test(framework))return {firstKnownDiagnostic:record("XCTEST_CASE_FAILED_MARKER")};
+    }
+    return {firstKnownDiagnostic:null as Diagnostic|null};
+  };
+  const out=parse(stdout),err=parse(stderr);
+  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation:protocolGood?protocol.scenarios.find(row=>row.assertion==="NOT_COMPLETED")?.scenario??"UNKNOWN":"UNKNOWN",protocolStatus:protocol.status,stdout:out,stderr:err};
 }
 export function nativeIdentity(input: {source: string; tree: string; packageHash: string; run: string|undefined; attempt: string|undefined}) {
   const sha = (v: string, n: number) => new RegExp(`^[a-f0-9]{${n}}$`).test(v) ? v : null;
