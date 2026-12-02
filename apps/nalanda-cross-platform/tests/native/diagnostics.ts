@@ -21,6 +21,55 @@ export function stateKey(label: string): string {
 }
 const bound = (value: number) => Math.max(0, Math.min(1000, Math.trunc(value)));
 type UiNode = Record<string, string>;
+// Fixed product labels only. Editable text is a value, never a field identity.
+const androidInputCatalog = {
+  DRAFT_PURPOSE: {name: "Student, vendor or purpose", hint: "Student, vendor or purpose e.g. April fee · NPS-1042", placeholder: "e.g. April fee · NPS-1042"},
+  DRAFT_AMOUNT: {name: "Amount (₹)", hint: "Amount (₹) 0.00", placeholder: "0.00"},
+  RESET_CONFIRMATION: {name: "Type ERASE LOCAL DRAFTS", hint: null, placeholder: null},
+} as const;
+export type AndroidInputKind = keyof typeof androidInputCatalog;
+export type AndroidInputLabel = (typeof androidInputCatalog)[AndroidInputKind]["name"];
+export function androidInputKey(label: string): AndroidInputKind|"UNKNOWN_INPUT" {
+  return Object.entries(androidInputCatalog).find(([,field])=>field.name===label)?.[0] as AndroidInputKind|undefined ?? "UNKNOWN_INPUT";
+}
+function androidNamedInputRows(tree: readonly UiNode[]) {
+  return tree.filter(n=>n.package==="com.nalandaps.erp" && n.class==="android.widget.EditText" && n.password!=="true");
+}
+function androidInputIdentities(node: UiNode): AndroidInputKind[] {
+  // Chromium may expose the complete source-defined name+placeholder as one hint.
+  // Do not join nodes, match substrings, or use typed text to identify a control.
+  return (Object.keys(androidInputCatalog) as AndroidInputKind[]).filter(kind=>{
+    const field=androidInputCatalog[kind];
+    return node["content-desc"]===field.name || node.hint===field.name || (field.hint!==null && node.hint===field.hint);
+  });
+}
+// Legacy placeholders never select a field, but a different known field's
+// placeholder contradicts an otherwise accepted name on the same node.
+function androidInputConflictKinds(node: UiNode): AndroidInputKind[] {
+  const accepted=androidInputIdentities(node);
+  return (Object.keys(androidInputCatalog) as AndroidInputKind[]).filter(kind=>{
+    const placeholder=androidInputCatalog[kind].placeholder;
+    return accepted.includes(kind) || (placeholder!==null && (node["content-desc"]===placeholder || node.hint===placeholder));
+  });
+}
+export function androidInputFields(tree: readonly UiNode[], kind: AndroidInputKind|"PIN"|"UNKNOWN_INPUT") {
+  if(kind==="PIN")return tree.filter(n=>n.package==="com.nalandaps.erp" && n.class==="android.widget.EditText" && n.password==="true");
+  if(kind==="UNKNOWN_INPUT")return [];
+  const rows=androidNamedInputRows(tree).map(node=>({node,identities:androidInputIdentities(node)}));
+  if(rows.some(row=>{const kinds=androidInputConflictKinds(row.node);return kinds.length>1 && kinds.includes(kind);}))return [];
+  return rows.filter(row=>row.identities.length===1 && row.identities[0]===kind).map(row=>row.node);
+}
+function androidInputMatches(tree: readonly UiNode[]) {
+  const rows=androidNamedInputRows(tree);
+  return Object.fromEntries((Object.keys(androidInputCatalog) as AndroidInputKind[]).map(kind=>{
+    const field=androidInputCatalog[kind];
+    const conflicts=rows.filter(n=>{const kinds=androidInputConflictKinds(n);return kinds.length>1 && kinds.includes(kind);}).length;
+    const count=androidInputFields(tree,kind).length;
+    const legacyPlaceholderOnly=field.placeholder===null?0:rows.filter(n=>androidInputIdentities(n).length===0 && (n["content-desc"]===field.placeholder || n.hint===field.placeholder)).length;
+    return [kind,{matches:bound(count),category:conflicts>0?"CONFLICT":count===0?"NONE":count===1?"ONE":"MULTIPLE",conflicts:bound(conflicts),legacyPlaceholderOnly:bound(legacyPlaceholderOnly)}];
+  }));
+}
+
 // Only source-defined display states escape. Absence of a known label is UNKNOWN,
 // not a successful unlock or a diagnosis of the native vault operation.
 function androidUnlockView(display: readonly UiNode[]) {
@@ -66,7 +115,7 @@ export function androidState(tree: readonly UiNode[]) {
   const queueCount = androidQueueCount(tree);
   const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, key === "EMPTY_QUEUE" ? queueCount === "ZERO" : display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
   const appUi={nodes:bound(own.length),webViews:bound(own.filter(n=>n.class==="android.webkit.WebView").length),editableFields:bound(own.filter(n=>n.class==="android.widget.EditText").length),focusedEditableFields:bound(own.filter(n=>n.class==="android.widget.EditText"&&n.focused==="true").length)};
-  return {controls, states, appUi, queueCount, unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
+  return {controls, states, appUi, queueCount, inputMatches:androidInputMatches(tree), unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
 }
 
 const processCauses = new Set(["CHILD_STARTUP_FAILED", "CHILD_GROUP_UNRECONCILED", "CHILD_TIMEOUT", "CHILD_CANCELLED", "CHILD_OUTPUT_LIMIT", "CHILD_EXIT_FAILED", "PRIVATE_RETENTION_FAILED"]);

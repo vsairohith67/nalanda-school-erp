@@ -434,4 +434,75 @@ class PriorRetentionWindow5ATests(unittest.TestCase):
         with patch.object(q.subprocess, 'check_output', return_value=raw), patch.object(q, 'sha', return_value='0' * 64), self.assertRaisesRegex(ValueError, 'PRIOR_RETENTION_WINDOW_CHANGED'):
             q.prior_retention_window(self.source)
 
+
+class PublicPreflightDiagnosticTests(unittest.TestCase):
+    generic = ('BUILD_SCAN_ONLY_NOT_ADMITTED_PREFLIGHT_REFUSED',)
+
+    def test_real_candidate_guard_emits_only_fixed_id_after_generic_marker(self):
+        with patch.dict(q.os.environ, {'BASE_CANDIDATE_ID': 'fixture-unknown'}, clear=True):
+            try:
+                q.selected_base_candidate('a' * 40, 'amd64', retention_only=True)
+            except ValueError as error:
+                lines = q.preflight_refusal_lines(error)
+            else:
+                self.fail('candidate guard did not refuse')
+        self.assertEqual(lines, self.generic + ('BUILD_SCAN_PREFLIGHT_GUARD=BASE_CANDIDATE_UNKNOWN',))
+
+    def test_real_changed_material_guard_reports_fixed_id_without_new_acquisition(self):
+        config = json.loads(Path('config/runtime-base-prior-blocked.json').read_text())
+        inputs = dict(json.loads(config['reports']['amd64']['raw'])['inputs'])
+        inputs['pnpm-lock.yaml'] = '0' * 64
+        with patch.object(q, 'request', side_effect=AssertionError('NETWORK_FORBIDDEN')):
+            try:
+                q.validate_prior_blocked_base(config, 'amd64', inputs)
+            except ValueError as error:
+                lines = q.preflight_refusal_lines(error)
+            else:
+                self.fail('changed material did not refuse')
+        self.assertEqual(lines, self.generic + ('BUILD_SCAN_PREFLIGHT_GUARD=PRIOR_MATERIAL_CHANGED',))
+        self.assertNotIn(inputs['pnpm-lock.yaml'], ''.join(lines))
+
+    def test_existing_check_guard_type_and_fixed_output_are_preserved(self):
+        try:
+            q.check(False, 'HOST_UNSAFE')
+        except ValueError as error:
+            self.assertIs(type(error), ValueError)
+            self.assertEqual(q.preflight_refusal_lines(error), self.generic + ('BUILD_SCAN_PREFLIGHT_GUARD=HOST_UNSAFE',))
+        else:
+            self.fail('guard did not refuse')
+
+    def test_unknown_and_private_exception_arguments_stay_generic(self):
+        private = 'fixture-private-path fixture-private-token fixture-private-hash'
+        errors = [ValueError(private), ValueError('UNKNOWN_PROGRAM_GUARD'),
+                  ValueError('HOST_UNSAFE\n' + private), ValueError('HOST_UNSAFE', private),
+                  RuntimeError('HOST_UNSAFE'), OSError(private), ValueError()]
+        for error in errors:
+            with self.subTest(kind=type(error).__name__):
+                self.assertEqual(q.preflight_refusal_lines(error), self.generic)
+
+    def test_non_plain_string_arguments_are_never_coerced(self):
+        class PrivateObject:
+            def __str__(self):
+                raise AssertionError('PRIVATE_OBJECT_STRINGIFIED')
+        class PrivateString(str):
+            def __str__(self):
+                raise AssertionError('PRIVATE_STRING_STRINGIFIED')
+        for argument in (PrivateObject(), PrivateString('HOST_UNSAFE')):
+            self.assertEqual(q.preflight_refusal_lines(ValueError(argument)), self.generic)
+
+    def test_exception_subclasses_are_never_stringified_or_trusted(self):
+        class PrivateValueError(ValueError):
+            def __str__(self):
+                raise AssertionError('PRIVATE_EXCEPTION_STRINGIFIED')
+        self.assertEqual(q.preflight_refusal_lines(PrivateValueError('HOST_UNSAFE')), self.generic)
+
+    def test_formatter_cannot_touch_files_processes_or_network(self):
+        forbidden = AssertionError('DIAGNOSTIC_IO_FORBIDDEN')
+        with patch('builtins.open', side_effect=forbidden), patch.object(q, 'write', side_effect=forbidden), \
+                patch.object(q, 'request', side_effect=forbidden), patch.object(q.subprocess, 'Popen', side_effect=forbidden), \
+                patch.object(q.subprocess, 'check_output', side_effect=forbidden):
+            self.assertEqual(q.preflight_refusal_lines(ValueError('PRIOR_MATERIAL_CHANGED')),
+                             self.generic + ('BUILD_SCAN_PREFLIGHT_GUARD=PRIOR_MATERIAL_CHANGED',))
+            self.assertEqual(q.preflight_refusal_lines(ValueError('fixture-private')), self.generic)
+
 if __name__=='__main__':unittest.main()

@@ -29,6 +29,54 @@ MAX_IMAGE = 1024 * 1024 * 1024
 RUNTIME = 'gcr.io/distroless/nodejs24-debian13:nonroot@sha256:9eeb7f5887d0e239e78264b06f7f11d2e14be534050481803a9e4728fcdd278e'
 BUILDER = 'node:24.19.0-bookworm-slim@sha256:a9f5f7c91a432850b2a8a7797adf5eadb6c733ceed61167806cee7ea7fbc29df'
 
+# Only fixed guard IDs from the existing retention preflight may be public.
+# Never stringify an arbitrary exception or expose its paths/arguments.
+PUBLIC_PREFLIGHT_GUARDS = frozenset((
+    'EPHEMERAL_EXACT_HEAD_CI_REQUIRED',
+    'HOST_UNSAFE',
+    'SOURCE_OR_NATIVE_ARCHITECTURE_INVALID',
+    'RUN_IDENTITY_REQUIRED',
+    'COMMITTED_CLEAN_SOURCE_REQUIRED',
+    'BASE_CANDIDATE_UNKNOWN',
+    'BASE_CANDIDATE_CONFIG_UNSAFE',
+    'BASE_CANDIDATE_CONFIG_CHANGED',
+    'BASE_CANDIDATE_AUTHORITY_INVALID',
+    'BASE_CANDIDATE_WINDOW_CHANGED',
+    'PRIOR_RETENTION_WINDOW_UNSAFE',
+    'PRIOR_RETENTION_WINDOW_UNCOMMITTED',
+    'PRIOR_RETENTION_WINDOW_CHANGED',
+    'BASE_CANDIDATE_EVENT_REQUIRED',
+    'REPORT_UNSAFE',
+    'BASE_CANDIDATE_EVENT_IDENTITY',
+    'BASE_CANDIDATE_EVENT_TIME',
+    'BASE_CANDIDATE_EVENT_OUTSIDE_WINDOW',
+    'BASE_CANDIDATE_PIN_CHANGED',
+    'BASE_CANDIDATE_CONTRACT_CHANGED',
+    'BASE_CANDIDATE_PLATFORM_MISSING',
+    'PRIOR_CANDIDATE_REQUIRED',
+    'PRIOR_CONFIG_UNSAFE',
+    'PRIOR_CONFIG_SUBSTITUTED',
+    'PRIOR_GRAPH_SUBSTITUTED',
+    'PRIOR_PRODUCER_SUBSTITUTED',
+    'PRIOR_INPUT_UNSAFE',
+    'PRIOR_INPUT_UNCOMMITTED',
+    'PRIOR_ARCH_INVALID',
+    'PRIOR_IDENTITY_INVALID',
+    'PRIOR_REPORT_SUBSTITUTED',
+    'PRIOR_REPORT_IDENTITY_INVALID',
+    'PRIOR_BLOCK_REQUIRED',
+    'PRIOR_MATERIAL_CHANGED',
+    'PRIOR_REPORTS_INCOMPLETE',
+    'PRIOR_POLICY_CHANGED',
+))
+
+def preflight_refusal_lines(error):
+    generic = ('BUILD_SCAN_ONLY_NOT_ADMITTED_PREFLIGHT_REFUSED',)
+    if (type(error) is ValueError and len(error.args) == 1
+            and type(error.args[0]) is str and error.args[0] in PUBLIC_PREFLIGHT_GUARDS):
+        return generic + ('BUILD_SCAN_PREFLIGHT_GUARD=' + error.args[0],)
+    return generic
+
 def check(value, code):
     if not value:
         raise ValueError(code)
@@ -681,6 +729,7 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except Exception:
-        print('BUILD_SCAN_ONLY_NOT_ADMITTED_PREFLIGHT_REFUSED')
+    except Exception as error:
+        for line in preflight_refusal_lines(error):
+            print(line)
         raise SystemExit(1)

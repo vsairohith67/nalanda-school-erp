@@ -44,3 +44,58 @@ it.each(queueCases)("accepts the empty queue only from a complete scoped zero co
   expect(projected.states.EMPTY_QUEUE).toBe(category === "ZERO");
   expect(JSON.stringify(projected)).not.toContain("fixture-private");
 });
+
+// UNIT_OR_CONTRACT: actual adapter methods over finite XML transport fixtures only.
+const fieldContracts = [
+  {kind: "DRAFT_PURPOSE", label: "Student, vendor or purpose", combined: "Student, vendor or purpose e.g. April fee · NPS-1042", placeholder: "e.g. April fee · NPS-1042"},
+  {kind: "DRAFT_AMOUNT", label: "Amount (₹)", combined: "Amount (₹) 0.00", placeholder: "0.00"},
+  {kind: "RESET_CONFIRMATION", label: "Type ERASE LOCAL DRAFTS", combined: null, placeholder: null},
+] as const;
+const privateFieldValue = "fixture-private-typed-value";
+const fieldNode = (extra: Record<string,string> = {}) => ({package: appId, class: "android.widget.EditText", password: "false", text: privateFieldValue, bounds: "[10,10][30,30]", ...extra});
+function fieldAdapter(tree: Record<string,string>[]) {
+  const adapter=new Android("fixture-only-adb","emulator-5580",".");const calls:string[][]=[];
+  const escape=(value:string)=>value.replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;");
+  const xml="<hierarchy>"+tree.map(node=>"<node "+Object.entries(node).map(([key,value])=>key+'="'+escape(value)+'"').join(" ")+"/>").join("")+"</hierarchy>";
+  adapter.run=async args=>{calls.push(args);return args.includes("cat")?xml:"";};
+  return {adapter,calls};
+}
+for(const contract of fieldContracts) {
+  for(const property of ["content-desc","hint"] as const)it("targets exactly one semantic "+contract.kind+" using "+property+" while ignoring its private value",async()=>{
+    const {adapter,calls}=fieldAdapter([fieldNode({[property]:contract.label})]);
+    await adapter.input("Synthetic purpose",false,contract.label);
+    expect(calls.filter(args=>args[1]==="input").map(args=>args.slice(2))).toEqual([["tap","20","20"],["text","Synthetic%spurpose"],["keyevent","KEYCODE_BACK"]]);
+    const projected=androidState([fieldNode({[property]:contract.label})]);expect(projected.inputMatches[contract.kind]).toMatchObject({matches:1,category:"ONE",conflicts:0});expect(JSON.stringify(projected)).not.toContain(privateFieldValue);
+  });
+  if(contract.combined!==null)it("accepts only the complete source-defined hint representation for "+contract.kind,async()=>{
+    const {adapter}=fieldAdapter([fieldNode({hint:contract.combined!})]);await adapter.input("Synthetic purpose",false,contract.label);
+  });
+  const cases:[string,Record<string,string>[],string][]=[
+    ["absent",[],"NONE"],
+    ["duplicate",[fieldNode({hint:contract.label}),fieldNode({hint:contract.label})],"MULTIPLE"],
+    ["foreign",[fieldNode({hint:contract.label,package:"foreign.app"})],"NONE"],
+    ["wrong class",[fieldNode({hint:contract.label,class:"android.widget.TextView"})],"NONE"],
+    ["password",[fieldNode({hint:contract.label,password:"true"})],"NONE"],
+    ["typed value spoof",[fieldNode({text:contract.label})],"NONE"],
+    ["private prefix",[fieldNode({hint:privateFieldValue+" "+contract.label})],"NONE"],
+    ["partial label",[fieldNode({hint:contract.label.slice(0,-1)})],"NONE"],
+    ["conflicting identities",[fieldNode({hint:contract.label,"content-desc":fieldContracts.find(other=>other.kind!==contract.kind)!.label})],"CONFLICT"],
+    ["other field placeholder hint conflicts",[fieldNode({"content-desc":contract.label,hint:fieldContracts.find(other=>other.kind!==contract.kind && other.placeholder!==null)!.placeholder!})],"CONFLICT"],
+    ["other field placeholder description conflicts",[fieldNode({hint:contract.label,"content-desc":fieldContracts.find(other=>other.kind!==contract.kind && other.placeholder!==null)!.placeholder!})],"CONFLICT"],
+    ["conflict cannot hide behind another candidate",[fieldNode({hint:contract.label}),fieldNode({hint:contract.label,"content-desc":fieldContracts.find(other=>other.kind!==contract.kind)!.label})],"CONFLICT"],
+  ];
+  if(contract.placeholder!==null)cases.push(["legacy placeholder only",[fieldNode({hint:contract.placeholder})],"NONE"]);
+  it.each(cases)("refuses "+contract.kind+" %s without guessing or sending input",async(_name,tree,category)=>{
+    const {adapter,calls}=fieldAdapter(tree);let diagnostic;try{await adapter.input("Synthetic purpose",false,contract.label);}catch(error){diagnostic=adapter.failure(error);}
+    expect(diagnostic).toMatchObject({predicate:contract.kind+"_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});expect(calls.some(args=>args[1]==="input")).toBe(false);
+    const projected=androidState(tree);expect(projected.inputMatches[contract.kind].category).toBe(category);expect(JSON.stringify(projected)).not.toContain(privateFieldValue);
+  });
+}
+it("defaults reset to its explicit semantic label and refuses arbitrary selectors before acquisition",async()=>{
+ const {adapter}=fieldAdapter([fieldNode({hint:"Type ERASE LOCAL DRAFTS"})]);await adapter.input("ERASE LOCAL DRAFTS");
+ const refused=fieldAdapter([fieldNode({hint:privateFieldValue})]);await expect(refused.adapter.input("Synthetic purpose",false,privateFieldValue as any)).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(refused.calls).toEqual([]);
+});
+it.each(["duplicate","foreign","wrong class"])("keeps PIN field package/class/password uniqueness for %s",async condition=>{
+ const pin=fieldNode({password:"true",text:"12345678"});const tree=condition==="duplicate"?[pin,pin]:[{...pin,...(condition==="foreign"?{package:"foreign.app"}:{class:"android.widget.TextView"})}];const {adapter,calls}=fieldAdapter(tree);
+ await expect(adapter.input("12345678",true)).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);expect(JSON.stringify(androidState(tree))).not.toContain("12345678");
+});

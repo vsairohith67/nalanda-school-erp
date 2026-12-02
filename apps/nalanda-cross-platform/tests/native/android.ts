@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
-import { androidState, androidQueueCount, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
+import { androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
 type AcquisitionFailure = {predicate:string;cause:string;kind:string;child:ReturnType<typeof processMetadata>|null};
 type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null};
@@ -114,11 +114,11 @@ export class Android {
       }
     }
   }
-  async input(value: string, password = false, label?: string) {
-    const key=password?"PIN":label==="e.g. April fee · NPS-1042"?"DRAFT_PURPOSE":label==="0.00"?"DRAFT_AMOUNT":"RESET_CONFIRMATION";
-    await this.step(`${key}_INPUT_VALIDATE`,()=>assert(/^[\w %.-]{1,120}$/.test(value), "ANDROID_TEST_INPUT_INVALID"));
+  async input(value: string, password = false, label: AndroidInputLabel = "Type ERASE LOCAL DRAFTS") {
+    const key=password?"PIN":androidInputKey(label);
+    await this.step(`${key}_INPUT_VALIDATE`,()=>assert(key!=="UNKNOWN_INPUT" && /^[\w %.-]{1,120}$/.test(value), "ANDROID_TEST_INPUT_INVALID"));
     const tree = await this.step(`${key}_FIELD_ACQUIRE`,()=>this.tree());
-    const fields = tree.filter(n => n.package === appId && n.class === "android.widget.EditText" && (password ? n.password === "true" : n.password !== "true") && (!label || n.text === label || n["content-desc"] === label || n.hint === label));
+    const fields = androidInputFields(tree,key);
     await this.step(`${key}_FIELD_UNIQUE`,()=>assert.equal(fields.length, 1, "ANDROID_INPUT_NOT_UNIQUE"));
     const bounds=await this.step(`${key}_FIELD_BOUNDS`,()=>center(fields[0]));
     await this.step(`${key}_FIELD_FOCUS`,()=>this.run(["shell", "input", "tap", ...bounds]));
@@ -158,8 +158,8 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     for (const label of ["No remote server configured", "Download encrypted reference data"]) await a.check(label==="No remote server configured"?"F_REMOTE_DISABLED":"F_REFERENCE_DISABLED",()=>assert(t.some(n => n.package === appId && (n.text === label || n["content-desc"] === label) && n.enabled === "false")));
     await a.tap("Workspace");
     // Use ordinary visible fields only; missing references must refuse this draft.
-    await a.input("Synthetic purpose", false, "e.g. April fee · NPS-1042");
-    await a.input("1.00", false, "0.00");
+    await a.input("Synthetic purpose", false, "Student, vendor or purpose");
+    await a.input("1.00", false, "Amount (₹)");
     await a.tap("Save encrypted draft");
     await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items");
   });
@@ -190,7 +190,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
       await a.run(["shell","settings","put","system","user_rotation","1"]);await a.locked();
       await a.run(["shell","settings","put","system","font_scale","1.3"]);
       await a.check("H_FONT_SCALE_APPLIED",async()=>assert((await a.run(["shell","settings","get","system","font_scale"])).trim()==="1.3"));await a.locked();
-      const candidate=(await a.tree()).find(n=>n.package===appId&&n.password==="true");const field=await a.check("H_PIN_FIELD_READY",()=>{assert(candidate);return candidate;});
+      const candidates=androidInputFields(await a.tree(),"PIN");const field=await a.check("H_PIN_FIELD_READY",()=>{assert.equal(candidates.length,1,"ANDROID_INPUT_NOT_UNIQUE");return candidates[0];});
       await a.run(["shell","input","tap",...center(field)]);
       const ime=await a.run(["shell","dumpsys","input_method"]);await a.check("H_IME_VISIBLE",()=>assert(/mInputShown=true|mIsInputViewShown=true/.test(ime),"ANDROID_SOFTWARE_KEYBOARD_NOT_SHOWN"));
       await a.run(["shell","input","keyevent","KEYCODE_BACK"]);await a.locked();
