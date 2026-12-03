@@ -463,15 +463,79 @@ jobs:
           PY
           )"
           APP_SHA="$(node node_modules/tsx/dist/cli.mjs -e 'import {packageDigest} from "./apps/nalanda-cross-platform/tests/native/execute.ts"; console.log(packageDigest(process.argv[1]))' "$APP_PATH")"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git show -s --format=%T "$SOURCE_SHA")"
           native_status=0
           for kind in phone tablet; do
+            profile_status=0
             if node node_modules/tsx/dist/cli.mjs apps/nalanda-cross-platform/tests/native/execute.ts --mode execute --platform IOS --target-kind "$kind" --package "$APP_PATH" --sha256 "$APP_SHA" --tool /usr/bin/xcrun --metadata-tool /usr/bin/xcodebuild --output "$RUNNER_TEMP/native-1b-ios-$kind" > "tmp/platform-review/native-1b-ios-$kind-summary.json"; then
               :
             else
+              profile_status=$?
               native_status=1
             fi
-            if ! cat "tmp/platform-review/native-1b-ios-$kind-summary.json" 2>/dev/null; then
+            # A second profile may not lose the preceding process's unsettled-work barrier.
+            # Files remain artifact evidence; never cat an unvalidated summary into logs.
+            if ! node --input-type=module - "$SOURCE_SHA" "$SOURCE_TREE" "$APP_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$kind" "$profile_status" <<'NATIVE_PROFILE_ADMISSION'
+          import {lstatSync,openSync,fstatSync,readSync,closeSync} from "node:fs";
+          import path from "node:path";
+          const ok=value=>{if(!value)throw Error("IOS_PROFILE_FAMILY_ADMISSION_REFUSED");};
+          const object=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
+          const integer=(value,max)=>Number.isSafeInteger(value)&&value>=0&&value<=max;
+          const keys=(value,allowed)=>object(value)&&Object.keys(value).length===allowed.length&&Object.keys(value).every(key=>allowed.includes(key));
+          const processKeys=["exit","signal","durationMs","timedOut","cancelled","startupFailed","outputLimit","terminationFailed","closed"];
+          const flags=["timedOut","cancelled","startupFailed","outputLimit","terminationFailed","closed"];
+          const signals=["SIGTERM","SIGKILL","SIGINT","SIGABRT","SIGBREAK"];
+          const settled=value=>keys(value,processKeys)&&flags.every(key=>typeof value[key]==="boolean")&&value.closed===true&&value.terminationFailed===false&&integer(value.durationMs,1000000000)&&(value.exit===null||integer(value.exit,4294967295))&&(value.signal===null||signals.includes(value.signal));
+          const safeFailure=value=>value===null||(keys(value,["stage","cause"])&&/^ios-[a-z0-9-]{1,80}$/.test(value.stage)&&["CHILD_STARTUP_FAILED","CHILD_TIMEOUT","CHILD_CANCELLED","CHILD_OUTPUT_LIMIT","CHILD_EXIT_FAILED"].includes(value.cause));
+          const successful=value=>settled(value)&&value.exit===0&&value.signal===null&&["timedOut","cancelled","startupFailed","outputLimit"].every(key=>value[key]===false);
+          const commanded=(status,value)=>settled(value)&&((status==="PASS"&&successful(value))||(status==="FAILED"&&!successful(value)));
+          const same=(a,b)=>["dev","ino","size","mtimeNs","ctimeNs"].every(key=>a[key]===b[key]);
+          let fd;
+          try {
+            const [source,tree,packageHash,runText,attemptText,kind,exitText]=process.argv.slice(2);
+            ok(process.argv.length===9&&/^[a-f0-9]{40}$/.test(source)&&/^[a-f0-9]{40}$/.test(tree)&&/^[a-f0-9]{64}$/.test(packageHash));
+            const run=Number(runText),attempt=Number(attemptText),exit=Number(exitText);
+            ok(/^[1-9][0-9]*$/.test(runText)&&integer(run,Number.MAX_SAFE_INTEGER)&&/^[1-9][0-9]*$/.test(attemptText)&&integer(attempt,Number.MAX_SAFE_INTEGER)&&/^(?:0|[1-9][0-9]{0,2})$/.test(exitText)&&integer(exit,255)&&["phone","tablet"].includes(kind));
+            for(const dir of ["tmp","tmp/platform-review"]){const stat=lstatSync(dir,{bigint:true});ok(stat.isDirectory()&&!stat.isSymbolicLink());}
+            const file=path.join("tmp/platform-review",`native-1b-ios-${kind}-summary.json`),initial=lstatSync(file,{bigint:true});
+            ok(initial.isFile()&&!initial.isSymbolicLink()&&initial.size>0n&&initial.size<=131072n);
+            fd=openSync(file,"r");ok(same(initial,fstatSync(fd,{bigint:true})));
+            const buffer=Buffer.alloc(131073);let size=0;
+            while(size<buffer.length){const read=readSync(fd,buffer,size,buffer.length-size,size);if(read===0)break;size+=read;}
+            ok(size<=131072&&BigInt(size)===initial.size&&same(initial,fstatSync(fd,{bigint:true})));
+            const final=lstatSync(file,{bigint:true});ok(final.isFile()&&!final.isSymbolicLink()&&same(initial,final));
+            const bytes=buffer.subarray(0,size),text=bytes.toString("utf8"),summary=JSON.parse(text);
+            ok(Buffer.from(text,"utf8").equals(bytes)&&JSON.stringify(summary)+"\n"===text&&object(summary));
+            const top=["platform","targetKind","status","evidenceRetention","identity","versions","environment","setup","scenarios","scenarioEvidence","journeyDiagnostic","cleanup","cleanupFailure","failure","observedChildFailure","appInput","build","buildProcess","authenticated","physical"];
+            ok(Object.keys(summary).every(key=>top.includes(key))&&summary.platform==="IOS"&&summary.targetKind===kind&&summary.authenticated===false&&summary.physical===false&&summary.evidenceRetention==="LOCAL_PRIVATE");
+            const id=summary.identity;ok(keys(id,["source","tree","packageHash","run","attempt"])&&id.source===source&&id.tree===tree&&id.packageHash===packageHash&&id.run===run&&id.attempt===attempt);
+            ok(summary.status===(exit===0?"PASS":"FAILED")&&summary.cleanup==="VERIFIED"&&safeFailure(summary.observedChildFailure));
+            ok(summary.buildProcess===null||settled(summary.buildProcess));
+            if(exit===0)ok(successful(summary.buildProcess));
+            if(exit===0)ok(summary.failure===null&&summary.observedChildFailure===null);
+            else {
+            const failure=summary.failure;
+            const stages={IOS_XCODE_STAGE_FAILED:["ios-build-ui-runner","ios-real-ui-journey","ios-dark-locked-layout"],IOS_CHILD_OPERATION_FAILED:["ios-sdk-version","ios-device-query-support","ios-create-owned-target","ios-created-readback","ios-boot","ios-boot-readiness","ios-target-readback","ios-theme-read","ios-theme","ios-theme-readback","ios-dark-theme-read","ios-dark-theme","ios-dark-theme-readback","ios-final-locked-launch","ios-final-capture"]};
+            ok(keys(failure,["operation","cause","process","childFailure"])&&typeof failure.cause==="string"&&Object.hasOwn(stages,failure.cause)&&stages[failure.cause].includes(failure.operation)&&settled(failure.process));
+            if(["ios-real-ui-journey","ios-dark-locked-layout","ios-dark-theme-read","ios-dark-theme","ios-dark-theme-readback","ios-final-locked-launch","ios-final-capture"].includes(failure.operation))ok(successful(summary.buildProcess));
+            const p=failure.process,expected=p.startupFailed?"CHILD_STARTUP_FAILED":p.timedOut?"CHILD_TIMEOUT":p.cancelled?"CHILD_CANCELLED":p.outputLimit?"CHILD_OUTPUT_LIMIT":p.exit!==0?"CHILD_EXIT_FAILED":null;
+            ok(expected!==null&&safeFailure(failure.childFailure)&&failure.childFailure?.stage===failure.operation&&failure.childFailure?.cause===expected&&summary.observedChildFailure?.stage===failure.operation&&summary.observedChildFailure?.cause===expected);
+          }
+            const cleanup=summary.cleanupFailure;
+            ok(keys(cleanup,["status","initialState","shutdownCommand","shutdownState","deleteCommand","finalState","cause","shutdownProcess","deleteProcess","lastProcess"])&&cleanup.status==="VERIFIED"&&["Booted","Shutdown"].includes(cleanup.initialState)&&cleanup.shutdownState==="Shutdown"&&cleanup.finalState==="ABSENT"&&[null,"IOS_SHUTDOWN_COMMAND_FAILED","IOS_DELETE_COMMAND_FAILED"].includes(cleanup.cause)&&["PASS","FAILED"].includes(cleanup.deleteCommand));
+            ok(cleanup.initialState==="Booted"?(commanded(cleanup.shutdownCommand,cleanup.shutdownProcess)):(cleanup.shutdownCommand==="NOT_EXECUTED"&&cleanup.shutdownProcess===null));
+            ok(commanded(cleanup.deleteCommand,cleanup.deleteProcess));
+            ok(keys(cleanup.lastProcess,["stage","process","cause"])&&cleanup.lastProcess.stage==="ios-cleanup-readback"&&cleanup.lastProcess.cause===null&&successful(cleanup.lastProcess.process));
+          } catch {
+            console.error("IOS_PROFILE_FAMILY_ADMISSION_REFUSED");process.exitCode=1;
+          } finally {
+            if(fd!==undefined)try{closeSync(fd);}catch{console.error("IOS_PROFILE_FAMILY_ADMISSION_REFUSED");process.exitCode=1;}
+          }
+          NATIVE_PROFILE_ADMISSION
+            then
               native_status=1
+              break
             fi
           done
           exit "$native_status"

@@ -290,7 +290,7 @@ it.each([
 
 // Failure-only finite observations. Markers describe shell entry/exit, not device acceptance.
 function appleControllerDiagnostic(result:{error?:unknown;status:number|null;signal:string|null;stderr:unknown},elapsedMs:number) {
- const errorCodes=["ETIMEDOUT","ENOENT","EACCES","EPERM","ENOBUFS","ENOMEM","EAGAIN","EINVAL"];
+ const errorCodes=["ETIMEDOUT","ENOENT","EACCES","EPERM","ENOBUFS","ENOMEM","EAGAIN","EINVAL","E2BIG","ENAMETOOLONG"];
  const signals=["SIGTERM","SIGKILL","SIGINT","SIGABRT","SIGBREAK"];
  const markerNames=["SHELL_ENTER","PHONE","TABLET","LOOP_EXIT"];
  const code=typeof result.error==="object"&&result.error!==null&&"code" in result.error&&typeof result.error.code==="string"?result.error.code:null;
@@ -301,14 +301,78 @@ function appleControllerDiagnostic(result:{error?:unknown;status:number|null;sig
  return {errorCode:result.error!==undefined?(code!==null&&errorCodes.includes(code)?code:"UNKNOWN"):null,status:result.status===null?null:finite(result.status,4294967295),signal:result.signal===null?null:signals.includes(result.signal)?result.signal:"UNKNOWN",elapsedMs:finite(elapsedMs,1_000_000_000),markerProtocol:!markers.length?"UNAVAILABLE":valid?"OBSERVED":"INVALID",knownMarkerCount:Math.min(1000,markers.filter(value=>value>=0).length),shellEntered:valid&&markers.includes(0),phoneEntered:valid&&markers.includes(1),tabletEntered:valid&&markers.includes(2),shellExitObserved:valid&&markers.includes(3)};
 }
 
-it.each([[0,0,0],[1,0,1],[0,1,1],[1,1,1]])("executes both independent Apple targets and preserves aggregate exit (%i,%i)", (phone,tablet,expected)=>{
+const appleControllerShellQuote=(value:string)=>"'"+value.replaceAll("'","'\"'\"'")+"'";
+const appleControllerProcess=(exit=0)=>({exit,signal:null,durationMs:1,timedOut:false,cancelled:false,startupFailed:false,outputLimit:false,terminationFailed:false,closed:true});
+function appleControllerSummary(kind:"phone"|"tablet",exit:number):any {
+ return {platform:"IOS",targetKind:kind,status:exit===0?"PASS":"FAILED",evidenceRetention:"LOCAL_PRIVATE",identity:{source:"a".repeat(40),tree:"b".repeat(40),packageHash:"c".repeat(64),run:1234,attempt:1},authenticated:false,physical:false,buildProcess:appleControllerProcess(),cleanup:"VERIFIED",cleanupFailure:{status:"VERIFIED",initialState:"Booted",shutdownCommand:"PASS",shutdownState:"Shutdown",deleteCommand:"PASS",finalState:"ABSENT",cause:null,shutdownProcess:appleControllerProcess(),deleteProcess:appleControllerProcess(),lastProcess:{stage:"ios-cleanup-readback",process:appleControllerProcess(),cause:null}},failure:exit===0?null:{operation:"ios-real-ui-journey",cause:"IOS_XCODE_STAGE_FAILED",process:appleControllerProcess(1),childFailure:{stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"}},observedChildFailure:exit===0?null:{stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"}};
+}
+function appleControllerRun(phone:number,tablet:number,variant="ordinary") {
  const bash=process.platform==="win32"?"C:\\Program Files\\Git\\bin\\bash.exe":"/bin/bash";expect(existsSync(bash)).toBe(true);
- const workflow=readFileSync(".github/workflows/cross-platform-apps.yml","utf8");const loop=workflow.match(/          native_status=0\r?\n[\s\S]*?          exit "\$native_status"/)?.[0];expect(loop).toBeTruthy();
- const target=path.join(root,`apple-loop-${phone}-${tablet}`);mkdirSync(path.join(target,"tmp/platform-review"),{recursive:true});
- const fake=`set -euo pipefail\nprintf '%s\\n' 'NATIVE_TEST_CONTROLLER:SHELL_ENTER' >&2\ntrap 'printf "%s\\n" "NATIVE_TEST_CONTROLLER:LOOP_EXIT" >&2' EXIT\nAPP_PATH=source-only.app\nAPP_SHA=source-only\nRUNNER_TEMP=source-only\nnode() {\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n if [[ "$kind" == "phone" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:PHONE' >&2; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:TABLET' >&2; fi\n printf '%s\\n' "$kind" >> attempts\n printf '{"sourceOnly":true}\\n'\n if [[ "$kind" == "phone" ]]; then return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then return ${tablet}; fi\n return 99\n}\n`;
- const started=performance.now();const result=spawnSync(bash,["--noprofile","--norc","-c",fake+loop],{cwd:target,encoding:"utf8",timeout:5000,windowsHide:true});
- const diagnostic=JSON.stringify(appleControllerDiagnostic(result,Math.round(performance.now()-started)));
- expect(result.error===undefined,diagnostic).toBe(true);expect(result.status,diagnostic).toBe(expected);expect(readFileSync(path.join(target,"attempts"),"utf8").trim().split(/\r?\n/),diagnostic).toEqual(["phone","tablet"]);expect(result.stdout.trim().split(/\r?\n/).length,diagnostic).toBe(2);
+ const workflow=readFileSync(".github/workflows/cross-platform-apps.yml","utf8");
+ const extracted=workflow.match(/^          native_status=0\r?\n[\s\S]*?^          exit "\$native_status"/m)?.[0];expect(extracted).toBeTruthy();const loop=extracted!.replace(/^ {10}/gm,"");
+ const target=path.join(root,`apple-loop-${phone}-${tablet}-${variant}`);mkdirSync(path.join(target,"tmp/platform-review"),{recursive:true});
+ const first=appleControllerSummary("phone",phone);
+ if(variant==="unreconciled")first.cleanup="UNRECONCILED";
+ if(variant==="unclosed")first.failure.process.closed=false;
+ if(variant==="termination")first.failure.process.terminationFailed=true;
+ if(variant==="unknown-cause")first.failure.cause="IOS_LOCAL_OPERATION_UNKNOWN";
+ if(variant==="missing-process")first.failure.process=null;
+ if(variant==="unknown-operation")first.failure.operation="ios-unknown-operation";
+ if(variant==="zero-process")first.failure.process=appleControllerProcess();
+ if(variant==="closed-timeout"){
+  first.failure={operation:"ios-boot-readiness",cause:"IOS_CHILD_OPERATION_FAILED",process:{...appleControllerProcess(),exit:null,signal:"SIGTERM",timedOut:true},childFailure:{stage:"ios-boot-readiness",cause:"CHILD_TIMEOUT"}};
+  first.observedChildFailure={stage:"ios-boot-readiness",cause:"CHILD_TIMEOUT"};
+  first.buildProcess=null;
+ }
+ if(variant==="pass-unclosed-build"||variant==="failed-unclosed-build")first.buildProcess.closed=false;
+ if(variant==="pass-termination-build")first.buildProcess.terminationFailed=true;
+ if(variant==="missing-build")delete first.buildProcess;
+ if(variant==="last-readback-timeout")first.cleanupFailure.lastProcess.process.timedOut=true;
+ if(variant==="failed-cleanup-success-process"||variant==="closed-delete-failure"){first.cleanupFailure.deleteCommand="FAILED";first.cleanupFailure.cause="IOS_DELETE_COMMAND_FAILED";}
+ if(variant==="closed-delete-failure")first.cleanupFailure.deleteProcess.exit=1;
+ if(variant==="signalled-readback")first.cleanupFailure.lastProcess.process.signal="SIGTERM";
+ if(variant==="wrong-source")first.identity.source="d".repeat(40);
+ if(variant==="authenticated")first.authenticated=true;
+ if(variant==="physical")first.physical=true;
+ if(variant==="unknown-cleanup")first.cleanup="UNKNOWN";
+ if(variant==="unknown-field")first.unknownField=secret;
+ if(variant==="pass-exit1")first.status="PASS";
+ if(variant==="failed-exit0")first.status="FAILED";
+ let phoneText=JSON.stringify(first)+"\n";
+ if(variant==="empty")phoneText="";
+ if(variant==="malformed")phoneText=secret+"\n";
+ if(variant==="oversized")phoneText=secret+"x".repeat(131073)+"\n";
+ if(variant==="duplicate")phoneText=phoneText.replace('"cleanup":"VERIFIED"','"cleanup":"VERIFIED","cleanup":"VERIFIED"');
+ if(variant==="extra-json")phoneText+=JSON.stringify({privateCanary:secret})+"\n";
+ writeFileSync(path.join(target,"phone.fixture"),phoneText);writeFileSync(path.join(target,"tablet.fixture"),JSON.stringify(appleControllerSummary("tablet",tablet))+"\n");
+ const fake=`set -euo pipefail\nprintf '%s\\n' 'NATIVE_TEST_CONTROLLER:SHELL_ENTER' >&2\ntrap 'printf "%s\\n" "NATIVE_TEST_CONTROLLER:LOOP_EXIT" >&2' EXIT\nAPP_PATH=source-only.app\nAPP_SHA=${"c".repeat(64)}\nSOURCE_SHA=${"a".repeat(40)}\nSOURCE_TREE=${"b".repeat(40)}\nGITHUB_RUN_ID=1234\nGITHUB_RUN_ATTEMPT=1\nRUNNER_TEMP=source-only\nnode() {\n if [[ "$1" == "--input-type=module" ]]; then command ${appleControllerShellQuote(process.execPath.replaceAll("\\","/"))} "$@"; return; fi\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n if [[ "$kind" == "phone" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:PHONE' >&2; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:TABLET' >&2; fi\n printf '%s\\n' "$kind" >> attempts\n if [[ "$kind" == "phone" ]]; then cat phone.fixture; ${variant==="missing"?'rm -f tmp/platform-review/native-1b-ios-phone-summary.json; ':""}return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then cat tablet.fixture; return ${tablet}; fi\n return 99\n}\n`;
+ // Preserve the heredoc bytes: Windows -c argument transport changes this script.
+ writeFileSync(path.join(target,"controller.sh"),fake+loop,"utf8");
+ const started=performance.now();const result=spawnSync(bash,["--noprofile","--norc","controller.sh"],{cwd:target,encoding:"utf8",timeout:5000,windowsHide:true});
+ const attemptsPath=path.join(target,"attempts"),attemptsFilePresent=existsSync(attemptsPath);
+ // A pre-entry spawn failure must reach the existing finite assertion diagnostic;
+ // reading an absent journal here would replace it with an unrelated ENOENT.
+ const diagnostic=JSON.stringify({...appleControllerDiagnostic(result,Math.round(performance.now()-started)),attemptsFilePresent});
+ return {target,result,diagnostic,attempts:attemptsFilePresent?readFileSync(attemptsPath,"utf8").trim().split(/\r?\n/):[],phoneSha256:createHash("sha256").update(phoneText).digest("hex")};
+}
+it.each([[0,0,0],[1,0,1],[0,1,1],[1,1,1]])("executes both independent Apple targets and preserves aggregate exit (%i,%i)", (phone,tablet,expected)=>{
+ const f=appleControllerRun(phone,tablet);
+ expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(expected);expect(f.attempts,f.diagnostic).toEqual(["phone","tablet"]);expect(f.result.stdout).toBe("");
+ expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-phone-summary.json"))).toBe(true);expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-tablet-summary.json"))).toBe(true);
+});
+it("APPLE_ADMISSION: a naturally closed timeout with verified owned cleanup still admits the independent tablet",()=>{
+ const f=appleControllerRun(1,0,"closed-timeout");
+ expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(1);expect(f.attempts,f.diagnostic).toEqual(["phone","tablet"]);expect(f.result.stdout).toBe("");
+});
+it("APPLE_ADMISSION: a closed failed delete with successful owned ABSENT readback preserves verified cleanup",()=>{
+ const f=appleControllerRun(0,0,"closed-delete-failure");
+ expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(0);expect(f.attempts,f.diagnostic).toEqual(["phone","tablet"]);expect(f.result.stdout).toBe("");
+});
+it.each(["unreconciled","unclosed","termination","missing","empty","malformed","oversized","duplicate","extra-json","wrong-source","authenticated","physical","unknown-cleanup","unknown-field","pass-exit1","failed-exit0","unknown-cause","missing-process","unknown-operation","zero-process","pass-unclosed-build","pass-termination-build","missing-build","failed-unclosed-build","last-readback-timeout","failed-cleanup-success-process","signalled-readback"])("APPLE_ADMISSION: refuses %s before any tablet native effect without emitting raw summary data",variant=>{
+ const phone=["failed-exit0","pass-unclosed-build","pass-termination-build","missing-build","failed-cleanup-success-process"].includes(variant)?0:1,f=appleControllerRun(phone,0,variant);
+ expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(1);expect(f.attempts,f.diagnostic).toEqual(["phone"]);expect(f.result.stdout).toBe("");expect(f.result.stderr).toContain("IOS_PROFILE_FAMILY_ADMISSION_REFUSED");
+ const firstFile=path.join(f.target,"tmp/platform-review/native-1b-ios-phone-summary.json");if(variant!=="missing")expect(createHash("sha256").update(readFileSync(firstFile)).digest("hex")).toBe(f.phoneSha256);
+ expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-tablet-summary.json"))).toBe(false);for(const value of [secret,pin,hostPath])expect(f.result.stderr).not.toContain(value);
 });
 
 it("drops unknown process/identity/version fields and arbitrary signal/version strings",()=>{
@@ -999,4 +1063,114 @@ it.each(["missing","duplicate"])("COLD_RESTART: ready discovery lends no cached 
  let reads=0;const f=navigationFixtureAdapter(()=>++reads===1?coldRestartReady():coldRestartReady(mode==="missing"?"":coldRestartPin()+coldRestartPin()));
  await f.a.lockedForm();const failure=await f.a.input(pin,true).then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure).toMatchObject({predicate:"PIN_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+});
+
+
+// UNIT/CONTRACT: source-shaped centre occlusion, genuine bounded helper framing,
+// mocked ADB only. This is not a native hit-test or current G-cause verdict.
+function occlusionFixtureTree(body:string,clickableWrapper=false) {
+ const bounds="[0,0][411,824]";
+ const xml="<hierarchy>"+navigationFixtureNode({class:"android.widget.FrameLayout",bounds},navigationFixtureNode({class:"android.webkit.WebView",bounds,clickable:String(clickableWrapper)},navigationFixtureNode({class:"android.webkit.WebView",bounds,clickable:String(clickableWrapper)},body)))+"</hierarchy>";
+ const bytes=Buffer.from(xml),nonce="b5".repeat(16);
+ return parseHintBundle(["INSTRUMENTATION_RESULT: nps_protocol=NPS_NATIVE_HINT_TREE_V1",`INSTRUMENTATION_RESULT: nps_nonce=${nonce}`,"INSTRUMENTATION_RESULT: nps_status=PASS",`INSTRUMENTATION_RESULT: nps_payload=${bytes.toString("base64")}`,`INSTRUMENTATION_RESULT: nps_bytes=${bytes.length}`,`INSTRUMENTATION_RESULT: nps_sha256=${createHash("sha256").update(bytes).digest("hex")}`,"INSTRUMENTATION_CODE: -1", ""].join("\n"),nonce);
+}
+const occlusionCancel=(bounds="[186,781][249,824]",extra:Record<string,string>={})=>navigationFixtureButton("Cancel",{bounds,...extra});
+const occlusionFooter=()=>navigationFixtureButton("Sync activity",{bounds:"[170,754][250,824]"});
+const occlusionTapCalls=(calls:string[][])=>calls.filter(args=>args[2]==="tap");
+async function occlusionFailure(a:Android) {
+ return a.tap("Cancel").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>a.failure(error));
+}
+it("OCCLUSION: component-shaped covered centre reveals before a fresh original-centre tap",async()=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel(shown?"[186,600][249,644]":undefined)+occlusionFooter()));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.tap("Cancel");expect(f.captures()).toBe(2);expect(f.swipes()).toHaveLength(1);expect(navigationDirection(f.swipes()[0])).toBe("forward");
+ expect(f.calls).toEqual([["shell","input","swipe","205","618","205","206","300"],["shell","input","tap","217","622"]]);
+ expect(f.calls).not.toContainEqual(["shell","input","tap","217","802"]);
+});
+it("OCCLUSION: top obstruction derives reverse direction rather than assuming a footer",async()=>{
+ let shown=false;const blocker=navigationFixtureButton("Workspace",{bounds:"[170,0][250,100]"});
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel(shown?"[186,160][249,204]":"[186,0][249,44]")+blocker));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.tap("Cancel");expect(navigationDirection(f.swipes()[0])).toBe("reverse");expect(occlusionTapCalls(f.calls)).toEqual([["shell","input","tap","217","182"]]);expect(f.captures()).toBe(2);
+});
+it("OCCLUSION: original clear centre activates once without movement",async()=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel("[186,600][249,644]")+occlusionFooter()));
+ await f.a.tap("Cancel");expect(f.calls).toEqual([["shell","input","tap","217","622"]]);expect(f.captures()).toBe(1);
+});
+it("OCCLUSION: read-only text presence does not authorize the subsequent covered tap",async()=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel()+occlusionFooter()));
+ await f.a.text("Cancel");const failure=await occlusionFailure(f.a);
+ expect(failure).toMatchObject({cause:"ANDROID_CONTROL_CENTRE_COVERED",kind:"ASSERTION"});expect(f.swipes()).toHaveLength(3);expect(f.captures()).toBe(5);expect(occlusionTapCalls(f.calls)).toEqual([]);excluded(failure);
+});
+it("OCCLUSION: persistent obstruction exhausts the original three recoveries without any tap",async()=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel()+occlusionFooter()));const failure=await occlusionFailure(f.a);
+ expect(failure).toMatchObject({predicate:"CONTROL_CANCEL_HIT_TARGET",cause:"ANDROID_CONTROL_CENTRE_COVERED",kind:"ASSERTION"});expect(f.swipes()).toHaveLength(3);expect(f.captures()).toBe(4);expect(occlusionTapCalls(f.calls)).toEqual([]);excluded(failure);
+});
+it.each([
+ ["equal nearest corridors",occlusionCancel("[186,390][249,434]")+navigationFixtureButton("Workspace",{bounds:"[170,380][250,444]"})],
+ ["no vertical corridor",occlusionCancel()+navigationFixtureButton("Workspace",{bounds:"[170,0][250,824]"})],
+ ["disjoint endpoint action",occlusionCancel()+occlusionFooter()+navigationFixtureButton("Workspace",{bounds:"[190,600][220,630]"})],
+ ["zero competing bounds",occlusionCancel("[186,600][249,644]")+navigationFixtureButton("Workspace",{bounds:"[0,0][0,0]"})],
+ ["unsafe competing bounds",occlusionCancel("[186,600][249,644]")+navigationFixtureButton("Workspace",{bounds:"[0,0][9007199254740992,10]"})],
+ ["centre on viewport edge",occlusionCancel("[0,10][1,50]")],
+] as const)("OCCLUSION: %s refuses unknown hit authority without movement",async(_name,body)=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(body));const failure=await occlusionFailure(f.a);
+ expect(failure).toMatchObject({cause:"ANDROID_CONTROL_HIT_UNKNOWN",kind:"ASSERTION"});expect(f.calls).toEqual([]);expect(f.captures()).toBe(1);expect(failure.acquisitionFailures).toBe(0);excluded(failure);
+});
+it.each([
+ ["duplicate",()=>occlusionCancel()+occlusionCancel(),"ANDROID_CONTROL_NOT_UNIQUE"],
+ ["disabled",()=>occlusionCancel(undefined,{enabled:"false"}),"ANDROID_CONTROL_DISABLED"],
+ ["ineligible",()=>occlusionCancel(undefined,{clickable:"false"}),"ANDROID_CONTROL_NOT_UNIQUE"],
+] as const)("OCCLUSION: %s target preserves original strict failure before reveal",async(_name,target,cause)=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(target()+occlusionFooter()));const failure=await occlusionFailure(f.a);
+ expect(failure.cause).toBe(cause);expect(f.calls).toEqual([]);expect(f.captures()).toBe(1);excluded(failure);
+});
+it("OCCLUSION: clickable structural WebViews and static overlapping rows are not competing actions",async()=>{
+ let shown=false;const staticOverlay=navigationFixtureNode({bounds:"[0,0][411,824]"});
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel(shown?"[186,600][249,644]":undefined)+occlusionFooter()+staticOverlay,true));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.tap("Cancel");expect(f.swipes()).toHaveLength(1);expect(occlusionTapCalls(f.calls)).toEqual([["shell","input","tap","217","622"]]);
+});
+it("OCCLUSION: an actionable descendant grants no parent activation authority",async()=>{
+ const body=navigationFixtureNode({class:"android.widget.Button",text:"Cancel",clickable:"true",bounds:"[186,600][249,644]"},navigationFixtureButton("Workspace",{bounds:"[190,605][240,640]"}));
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(body));const failure=await occlusionFailure(f.a);expect(failure.cause).toBe("ANDROID_CONTROL_HIT_UNKNOWN");expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each(["duplicate","disabled"])("OCCLUSION: fresh post-reveal %s target cannot inherit the prior target",async mode=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>occlusionFixtureTree((shown?(mode==="duplicate"?occlusionCancel("[186,600][249,644]")+occlusionCancel("[260,600][320,644]"):occlusionCancel("[186,600][249,644]",{enabled:"false"})):occlusionCancel())+occlusionFooter()));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};const failure=await occlusionFailure(f.a);
+ expect(failure.cause).toBe(mode==="duplicate"?"ANDROID_CONTROL_NOT_UNIQUE":"ANDROID_CONTROL_DISABLED");expect(f.swipes()).toHaveLength(1);expect(f.captures()).toBe(2);expect(occlusionTapCalls(f.calls)).toEqual([]);excluded(failure);
+});
+it.each(["clickability mutation","partial capture","mixed capture"])("OCCLUSION: %s cannot erase a competing action or fall back to legacy authority",async mode=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel()+occlusionFooter())),original=f.a.tree.bind(f.a);
+ f.a.tree=async()=>{const tree=await original();if(mode==="clickability mutation")tree[tree.length-1].clickable="false";else if(mode==="partial capture")tree.pop();else {const other=await original();tree[tree.length-1]=other[other.length-1];}return tree;};
+ const failure=await occlusionFailure(f.a);expect(failure.cause).toBe("ANDROID_CONTROL_HIT_UNKNOWN");expect(f.calls).toEqual([]);excluded(failure);
+});
+it("OCCLUSION: unknown native structure cannot fall back to an apparently clear legacy row",async()=>{
+ const xml=occlusionFixtureTree(occlusionCancel("[186,600][249,644]")),f=navigationFixtureAdapter(()=>xml.replace("<hierarchy>","<hierarchy> "));
+ const failure=await occlusionFailure(f.a);expect(failure.cause).toBe("ANDROID_CONTROL_HIT_UNKNOWN");expect(f.calls).toEqual([]);excluded(failure);
+});
+it("OCCLUSION: known locked display never grants an obstruction recovery",async()=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel()+occlusionFooter()+navigationFixtureText("Welcome back")));const failure=await occlusionFailure(f.a);
+ expect(failure.cause).toBe("ANDROID_CONTROL_CENTRE_COVERED");expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED","QA_PROCESS_FAILED_OR_CANCELLED"])("OCCLUSION: %s reveal failure remains primary and no later capture/tap occurs",async code=>{
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel()+occlusionFooter()));f.a.run=async args=>{f.calls.push([...args]);throw Error(code);};const failure=await occlusionFailure(f.a);
+ expect(failure).toMatchObject(code==="QA_PROCESS_RETENTION_FAILED"?{cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION"}:code==="QA_PROCESS_GROUP_UNRECONCILED"?{cause:"CHILD_GROUP_UNRECONCILED",kind:"CHILD_PROCESS"}:{cause:"CHILD_EXECUTION_FAILED",kind:"CHILD_PROCESS"});expect(f.captures()).toBe(1);expect(f.swipes()).toHaveLength(1);expect(occlusionTapCalls(f.calls)).toEqual([]);expect(failure.acquisitionFailures).toBe(0);excluded(failure);
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED","QA_PROCESS_FAILED_OR_CANCELLED"])("OCCLUSION: %s fresh capture failure after reveal never uses the earlier target",async code=>{
+ let captures=0;const a=new Android("source-only-adb","emulator-5580",root),calls:string[][]=[];
+ a.captureTreeUsing(async()=>{if(++captures===1)return occlusionFixtureTree(occlusionCancel()+occlusionFooter());throw Error(code);});a.run=async args=>{calls.push([...args]);return "";};const failure=await occlusionFailure(a);
+ expect(failure).toMatchObject(code==="QA_PROCESS_RETENTION_FAILED"?{cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION"}:code==="QA_PROCESS_GROUP_UNRECONCILED"?{cause:"CHILD_GROUP_UNRECONCILED",kind:"CHILD_PROCESS"}:{cause:"CHILD_EXECUTION_FAILED",kind:"CHILD_PROCESS"});expect(captures).toBe(2);expect(calls.filter(args=>args[2]==="swipe")).toHaveLength(1);expect(occlusionTapCalls(calls)).toEqual([]);expect(failure.acquisitionFailures).toBe(0);excluded(failure);
+});
+it("OCCLUSION: strict Unlock retains direct activation with a genuine metadata-only password field",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Welcome back")+coldRestartPin()+navigationFixtureButton("Unlock app",{bounds:"[120,240][280,280]"})));
+ await f.a.tap("Unlock app");expect(f.calls).toEqual([["shell","input","tap","200","260"]]);expect(f.captures()).toBe(1);expect(f.swipes()).toEqual([]);
+});
+it("OCCLUSION: observed target extent rejects the rendered footer padding gap as a reverse corridor",async()=>{
+ // Component-only counterexample: nav 762..816 leaves 7px below, smaller than
+ // the clipped 43px target. Neither the label nor a footer threshold decides.
+ let shown=false;const blocker=navigationFixtureButton("Sync activity",{bounds:"[170,762][250,816]"});
+ const f=navigationFixtureAdapter(()=>occlusionFixtureTree(occlusionCancel(shown?"[186,600][249,644]":undefined)+blocker));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.tap("Cancel");expect(f.captures()).toBe(2);expect(f.swipes()).toHaveLength(1);expect(navigationDirection(f.swipes()[0])).toBe("forward");expect(occlusionTapCalls(f.calls)).toEqual([["shell","input","tap","217","622"]]);
 });

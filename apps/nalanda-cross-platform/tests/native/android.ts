@@ -24,7 +24,7 @@ type TextBudget={deadline:number;swipes:number;movement:boolean};
 type QueueDiscovery={budget:TextBudget;phase:"heading-pending"|"heading-ready"|"counter-pending"|"complete"|"failed"};
 const textBudget=():TextBudget=>({deadline:Date.now()+60_000,swipes:0,movement:true});
 type Rect=Readonly<{left:number;top:number;right:number;bottom:number}>;
-type NodeProvenance=Readonly<{parent:UiNode|null;package:string;class:string;password:string;enabled:string;bounds:string}>;
+type NodeProvenance=Readonly<{parent:UiNode|null;package:string;class:string;password:string;enabled:string;clickable:string;bounds:string}>;
 type Capture=Readonly<{members:readonly UiNode[];root:UiNode;metadata:ReadonlyMap<UiNode,NodeProvenance>}>;
 const captures=new WeakMap<UiNode[],Capture>();
 // Sidecar authority is published only after a whole balanced, single-own-root parse.
@@ -63,7 +63,7 @@ function rememberCapture(xml:string,rows:UiNode[],decode:(value:string)=>string)
       if(parentMeta?.password==="true"&&row.password!=="true")return;
       const names=["text","content-desc","resource-id","hint"];
       if(row.password==="true"?!names.every(key=>!values.has(key)):!names.every(key=>values.has(key)))return;
-      metadata.set(row,Object.freeze({parent,package:row.package,class:row.class,password:row.password,enabled:row.enabled,bounds:row.bounds}));
+      metadata.set(row,Object.freeze({parent,package:row.package,class:row.class,password:row.password,enabled:row.enabled,clickable:row.clickable,bounds:row.bounds}));
       if(!tag.endsWith("/>"))stack.push(row);
     }
     if(opened&&closed&&root&&stack.length===0&&at===rows.length)captures.set(rows,Object.freeze({members:Object.freeze([...rows]),root,metadata}));
@@ -112,6 +112,65 @@ export function navigationSwipe(tree:UiNode[],direction:Direction):string[]|null
   const x=region.left+Math.floor((region.right-region.left)/2),low=region.top+Math.floor((region.bottom-region.top)/4),high=region.bottom-Math.floor((region.bottom-region.top)/4);
   if(!(region.left<x&&x<region.right&&region.top<low&&low<high&&high<region.bottom))return null;
   return ["shell","input","swipe",String(x),String(direction==="forward"?high:low),String(x),String(direction==="forward"?low:high),"300"];
+}
+type TapHit={state:"CLEAR"}|{state:"UNKNOWN"}|{state:"COVERED";args:string[]};
+/** Conservative competing-action geometry, not a complete native z-order hit test.
+ * Never changes the tap point: an observed obstruction requires a fresh reveal.
+ */
+function tapHit(tree:UiNode[],target:UiNode):TapHit {
+  const unknown:TapHit={state:"UNKNOWN"},value=capture(tree);
+  if(!value||!value.metadata.has(target)||!navigationSwipe(tree,"forward"))return unknown;
+  // Clickability is additional TAP authority only; text/navigation keep their
+  // original sidecar semantics and cannot gain authority from this snapshot.
+  if(value.members.some(row=>row.clickable!==value.metadata.get(row)!.clickable))return unknown;
+  const ancestor=(outer:UiNode,inner:UiNode)=>{
+    let current:UiNode|null=inner;
+    for(let depth=0;current!==null&&depth<=129;depth++) {
+      if(current===outer)return true;const meta=value.metadata.get(current);if(!meta)return false;current=meta.parent;
+    }
+    return false;
+  };
+  let region=rectangle(value.metadata.get(value.root)!.bounds)!;
+  for(const row of value.members)if(value.metadata.get(row)!.class==="android.webkit.WebView") {
+    const rect=rectangle(value.metadata.get(row)!.bounds)!;
+    region={left:Math.max(region.left,rect.left),top:Math.max(region.top,rect.top),right:Math.min(region.right,rect.right),bottom:Math.min(region.bottom,rect.bottom)};
+  }
+  const targetRect=rectangle(value.metadata.get(target)!.bounds);if(!targetRect)return unknown;
+  const [x,y]=center(target).map(Number); // The exact original activation point.
+  if(!(region.left<x&&x<region.right&&region.top<y&&y<region.bottom))return unknown;
+  const blockers:Rect[]=[];
+  for(const row of value.members) {
+    const meta=value.metadata.get(row)!;
+    // Structural wrappers are not competing actions. An actionable descendant
+    // cannot establish which action owns the centre, so it grants no tap.
+    if(row===target||meta.clickable!=="true"||ancestor(row,target))continue;
+    if(ancestor(target,row))return unknown;
+    const rect=rectangle(meta.bounds);if(!rect)return unknown;
+    blockers.push(rect);
+  }
+  // Inclusive edges deliberately refuse uncertain boundary hit targets.
+  const covers=(rect:Rect,px:number,py:number)=>rect.left<=px&&px<=rect.right&&rect.top<=py&&py<=rect.bottom;
+  if(!blockers.some(rect=>covers(rect,x,y)))return {state:"CLEAR"};
+  const low=region.top+1,high=region.bottom-1;
+  const blocked=blockers.filter(rect=>rect.left<=x&&x<=rect.right&&rect.bottom>=low&&rect.top<=high)
+    .map(rect=>({low:Math.max(low,rect.top),high:Math.min(high,rect.bottom)})).sort((a,b)=>a.low-b.low);
+  const merged:{low:number;high:number}[]=[];
+  for(const interval of blocked) {
+    const last=merged.at(-1);if(last&&interval.low<=last.high+1)last.high=Math.max(last.high,interval.high);else merged.push({...interval});
+  }
+  // A thin gap beyond an obstruction is not a target-sized reveal corridor.
+  // Use this capture's clipped target extent, never a footer/device threshold.
+  const above=y-targetRect.top,below=targetRect.bottom-y,candidates:number[]=[];
+  const corridor=(start:number,end:number)=>{const first=start+above,last=end-below;if(first<=last)candidates.push(Math.max(first,Math.min(y,last)));};
+  let next=low;
+  for(const interval of merged){if(next<interval.low)corridor(next,interval.low-1);next=interval.high+1;}
+  if(next<=high)corridor(next,high);
+  const ordered=candidates.sort((a,b)=>Math.abs(a-y)-Math.abs(b-y));
+  if(!ordered.length||(ordered.length>1&&Math.abs(ordered[0]-y)===Math.abs(ordered[1]-y)))return unknown;
+  const args=navigationSwipe(tree,ordered[0]<y?"forward":"reverse");if(!args)return unknown;
+  // Do not start or end the unchanged swipe on another disjoint action.
+  if(blockers.some(rect=>covers(rect,Number(args[3]),Number(args[4]))||covers(rect,Number(args[5]),Number(args[6]))))return unknown;
+  return {state:"COVERED",args};
 }
 const revealText=new Map<string,Direction>([
   ["Recent drafts","forward"],["0 items","forward"],["No remote server is configured.","reverse"],
@@ -290,6 +349,16 @@ export class Android {
       // strict errors, not permission to hide a target with another gesture.
       const n=await this.step(`CONTROL_${key}_RESOLVE`,()=>control(tree,label));
       const bounds=await this.step(`CONTROL_${key}_BOUNDS`,()=>center(n));
+      // PIN/Unlock retain their original handling. Real helper captures must
+      // prove TAP geometry; unbranded legacy unit fixtures gain no authority.
+      if(key!=="UNLOCK"&&(this.treeCapture!==null||captures.has(tree))) {
+        const hit=await this.step(`CONTROL_${key}_HIT_TARGET`,()=>{const result=tapHit(tree,n);assert(result.state!=="UNKNOWN","ANDROID_CONTROL_HIT_UNKNOWN");return result;});
+        if(hit.state==="COVERED") {
+          await this.step(`CONTROL_${key}_HIT_TARGET`,()=>assert(key!=="UNKNOWN_CONTROL"&&!knownLocked(tree)&&!this.unsettled&&!this.hintCaptureFailed&&i<3,"ANDROID_CONTROL_CENTRE_COVERED"));
+          tree=await this.step(`CONTROL_${key}_OCCLUSION_REVEAL`,async()=>{await this.run(hit.args);return this.tree();});
+          continue;
+        }
+      }
       await this.step(`CONTROL_${key}_ACTIVATE`,()=>this.run(["shell","input","tap",...bounds]));this.queueDiscovery=null;return;
     }
   }

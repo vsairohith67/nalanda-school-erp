@@ -10,7 +10,7 @@ const HEX=/^[a-f0-9]{64}$/;
 const REPOSITORY="vsairohith67/nalanda-school-erp";
 const WORKFLOW=".github/workflows/portable-staging-foundation.yml";
 type Key={id:string;algorithm:"Ed25519";publicKey:string;notBefore:number;notAfter:number;revoked:boolean};
-export type TrustRegistration={contract:"NALANDA_BUILD_AUTHORITY_V1";namespace:"PRODUCTION";generation:number;validUntil:number;ownerApproval:string;authority:Key;attestors:Key[];custodyDirectory:string;custodyApproval:string;debianKeyringSha256:string;debianSigners:string[];bootstrap:{nodeSha256:string;bundleSha256:string;manifestSha256:string}};
+export type TrustRegistration={contract:"NALANDA_BUILD_AUTHORITY_V2";namespace:"PRODUCTION";architecture:"amd64"|"arm64";generation:number;validUntil:number;ownerApproval:string;authority:Key;attestors:Key[];custodyDirectory:string;custodyApproval:string;debianKeyringSha256:string;debianSigners:string[];bootstrap:{nodeSha256:string;bundleSha256:string;manifestSha256:string}};
 export type ObservedSubject={identity:InputIdentity;workflowRef:string;workflowSha:string;recipeSha256:string;lockSha256:string};
 export type ResolvedInputPolicy=InputPolicy & {authorizationSha256:string;materialsSha256:string;expiresAt:number;debianKeyringSha256:string;debianSigners:string[];checkDocument:(d:InputDocument)=>void};
 
@@ -24,13 +24,22 @@ export function verifyRegisteredEd25519Key(value:Key,now:number){
 }
 const key=verifyRegisteredEd25519Key;
 
+/** Native process identity selects a fixed committed public registration only.
+ * Evidence, environment and CLI inputs cannot supply a registration pathname. */
+export function nativeProductionRegistration(nativeArchitecture:string) {
+ if(nativeArchitecture==="x64")return Object.freeze({architecture:"amd64" as const,relative:"scripts/portable/product-trust-registration-amd64.json"});
+ if(nativeArchitecture==="arm64")return Object.freeze({architecture:"arm64" as const,relative:"scripts/portable/product-trust-registration-arm64.json"});
+ throw Error("PRODUCTION_ARCHITECTURE_MISMATCH");
+}
+
 /** Pure cryptographic resolver. Tests use isolated generated keys, never the
  * production entrypoint or registration. No key is selected by evidence bytes. */
 export function resolveInputPolicy(registration:unknown,authorization:Buffer,observed:ObservedSubject,now:number,operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"ACQUIRE_DEPENDENCIES_ONLY"="BUILD_SCAN_ONLY_NOT_ADMITTED"):ResolvedInputPolicy {
  requireInput(registration!==null,"PRODUCTION_INPUT_TRUST_UNREGISTERED");
  const r=registration as TrustRegistration;
- nativeObject(r,["contract","namespace","generation","validUntil","ownerApproval","authority","attestors","custodyDirectory","custodyApproval","debianKeyringSha256","debianSigners","bootstrap"]);
- requireInput(r.contract==="NALANDA_BUILD_AUTHORITY_V1"&&r.namespace==="PRODUCTION"&&Number.isSafeInteger(now)&&Number.isSafeInteger(r.generation)&&r.generation>0&&Number.isSafeInteger(r.validUntil)&&now<r.validUntil,"PRODUCTION_REGISTRATION_INVALID");
+ nativeObject(r,["contract","namespace","architecture","generation","validUntil","ownerApproval","authority","attestors","custodyDirectory","custodyApproval","debianKeyringSha256","debianSigners","bootstrap"]);
+ requireInput(r.contract==="NALANDA_BUILD_AUTHORITY_V2"&&r.namespace==="PRODUCTION"&&Number.isSafeInteger(now)&&Number.isSafeInteger(r.generation)&&r.generation>0&&Number.isSafeInteger(r.validUntil)&&now<r.validUntil,"PRODUCTION_REGISTRATION_INVALID");
+ requireInput(r.architecture===observed.identity.architecture,"PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH");
  for(const approval of [r.ownerApproval,r.custodyApproval])requireInput(typeof approval==="string"&&/^https:\/\/[^\s]{1,500}$/.test(approval),"PRODUCTION_APPROVAL_REFERENCE_REQUIRED");
  requireInput(typeof r.custodyDirectory==="string"&&path.isAbsolute(r.custodyDirectory)&&path.normalize(r.custodyDirectory)===r.custodyDirectory,"PRODUCTION_CUSTODY_INVALID");
  nativeObject(r.bootstrap,["nodeSha256","bundleSha256","manifestSha256"]);requireInput(HEX.test(r.bootstrap.nodeSha256)&&HEX.test(r.bootstrap.bundleSha256)&&HEX.test(r.bootstrap.manifestSha256),"PRODUCTION_BOOTSTRAP_INVALID");
@@ -71,21 +80,23 @@ function privateBytes(file:string,max:number){const s=privatePath(file);requireI
 /** Runtime loader has fixed checked-in trust and custody paths. Environment
  * claims are observations cross-checked against the signed authorization. */
 export function loadProductionInputPolicy(workspace=process.cwd(),operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"ACQUIRE_DEPENDENCIES_ONLY"="BUILD_SCAN_ONLY_NOT_ADMITTED"){
- const registrationFile=path.join(workspace,"scripts/portable/product-trust-registration.json");
+ const native=nativeProductionRegistration(process.arch),registrationFile=path.join(workspace,native.relative);
  requireInput(existsSync(registrationFile),"PRODUCTION_INPUT_TRUST_UNREGISTERED");
  const registrationBytes=readFileSync(registrationFile);requireInput(registrationBytes.length<=16384,"PRODUCTION_REGISTRATION_BOUND");
  const registration=boundedJson(registrationBytes,16384) as TrustRegistration|null;
  requireInput(registration!==null,"PRODUCTION_INPUT_TRUST_UNREGISTERED");
+ requireInput(registration.contract==="NALANDA_BUILD_AUTHORITY_V2","PRODUCTION_REGISTRATION_INVALID");
+ requireInput(registration.architecture===native.architecture,"PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH");
  requireInput(process.platform==="linux"&&process.getuid?.()!==0,"PRODUCTION_RESOLVER_HOST");
  const git=(args:string[])=>execFileSync("git",args,{cwd:workspace,encoding:"utf8",timeout:10000,maxBuffer:1024*1024,env:{NODE_ENV:"production",PATH:"/usr/bin:/bin",LANG:"C",HOME:"/nonexistent",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null"}}).trim();
  const source=git(["rev-parse","HEAD"]),tree=git(["show","-s","--format=%T","HEAD"]);
  requireInput(git(["status","--porcelain","--untracked-files=no"])===""&&source===process.env.EXPECTED_SHA,"PRODUCTION_SOURCE_CHANGED");
- requireInput(git(["show",`${source}:scripts/portable/product-trust-registration.json`])===registrationBytes.toString().trim(),"PRODUCTION_REGISTRATION_CHANGED");
+ requireInput(git(["show",`${source}:${native.relative}`])===registrationBytes.toString().trim(),"PRODUCTION_REGISTRATION_CHANGED");
+ requireInput(process.env.TARGET_ARCHITECTURE===native.architecture,"PRODUCTION_ARCHITECTURE_MISMATCH");
  privatePath(registration.custodyDirectory,true);
  const authorizationFile=path.join(registration.custodyDirectory,"authorization.json");
  const authorization=privateBytes(authorizationFile,65536);
- const identity:InputIdentity={source,tree,architecture:process.arch==="arm64"?"arm64":"amd64",repository:process.env.GITHUB_REPOSITORY??"",workflow:WORKFLOW,runId:process.env.GITHUB_RUN_ID??"",attempt:process.env.GITHUB_RUN_ATTEMPT??"",job:process.env.GITHUB_JOB??""};
- requireInput(["x64","arm64"].includes(process.arch)&&process.env.TARGET_ARCHITECTURE===identity.architecture,"PRODUCTION_ARCHITECTURE_MISMATCH");
+ const identity:InputIdentity={source,tree,architecture:native.architecture,repository:process.env.GITHUB_REPOSITORY??"",workflow:WORKFLOW,runId:process.env.GITHUB_RUN_ID??"",attempt:process.env.GITHUB_RUN_ATTEMPT??"",job:process.env.GITHUB_JOB??""};
  const observed={identity,workflowRef:process.env.GITHUB_WORKFLOW_REF??"",workflowSha:process.env.GITHUB_WORKFLOW_SHA??"",recipeSha256:hashBytes(readFileSync(path.join(workspace,"Dockerfile"))),lockSha256:hashBytes(readFileSync(path.join(workspace,"pnpm-lock.yaml")))};
  const policy=resolveInputPolicy(registration,authorization,observed,Date.now(),operation);
  const guard=()=>{requireInput(hashBytes(privateBytes(authorizationFile,65536))===policy.authorizationSha256&&hashBytes(readFileSync(registrationFile))===hashBytes(registrationBytes),"PRODUCTION_AUTHORITY_CHANGED");resolveInputPolicy(registration,authorization,observed,Date.now(),operation);};

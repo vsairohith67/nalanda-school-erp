@@ -3,7 +3,7 @@ import {generateKeyPairSync,sign} from "node:crypto";
 import {readFileSync} from "node:fs";
 import path from "node:path";
 import {hashBytes} from "../scripts/portable/artifact-handoff";
-import {resolveInputPolicy,type TrustRegistration,type ObservedSubject} from "../scripts/portable/product-trust-policy";
+import {resolveInputPolicy,nativeProductionRegistration,type TrustRegistration,type ObservedSubject} from "../scripts/portable/product-trust-policy";
 import {TOOL_NAMES,productionInputPolicy} from "../scripts/portable/product-input-contract";
 import {offlineProductRecipe,materialAcquisitionRecipe,acquireMaterialBlob} from "../scripts/portable/product-materials";
 
@@ -13,7 +13,7 @@ function setup(){
  const entry=(pair:typeof root)=>({id:hashBytes(pair.publicKey.export({format:"der",type:"spki"})),algorithm:"Ed25519" as const,publicKey:pair.publicKey.export({format:"pem",type:"spki"}).toString(),notBefore:now-10000,notAfter:now+600000,revoked:false});
  const identity={source:"a".repeat(40),tree:"b".repeat(40),architecture:"amd64" as const,repository:"vsairohith67/nalanda-school-erp",workflow:".github/workflows/portable-staging-foundation.yml",runId:"123",attempt:"1",job:"backend-build-scan"};
  const observed:ObservedSubject={identity,workflowRef:identity.repository+"/"+identity.workflow+"@refs/heads/release/recovery-integration-1a",workflowSha:identity.source,recipeSha256:"1".repeat(64),lockSha256:"2".repeat(64)};
- const registration:TrustRegistration={contract:"NALANDA_BUILD_AUTHORITY_V1",namespace:"PRODUCTION",generation:1,validUntil:now+600000,ownerApproval:"https://example.invalid/TEST-ONLY-owner",custodyApproval:"https://example.invalid/TEST-ONLY-custody",debianKeyringSha256:"c".repeat(64),debianSigners:["A".repeat(40)],custodyDirectory:path.resolve("TEST-ONLY-NEVER-CREATED"),authority:entry(root),attestors:[entry(attestor)],bootstrap:{nodeSha256:"3".repeat(64),bundleSha256:"4".repeat(64),manifestSha256:"b".repeat(64)}};
+ const registration:TrustRegistration={contract:"NALANDA_BUILD_AUTHORITY_V2",namespace:"PRODUCTION",architecture:identity.architecture,generation:1,validUntil:now+600000,ownerApproval:"https://example.invalid/TEST-ONLY-owner",custodyApproval:"https://example.invalid/TEST-ONLY-custody",debianKeyringSha256:"c".repeat(64),debianSigners:["A".repeat(40)],custodyDirectory:path.resolve("TEST-ONLY-NEVER-CREATED"),authority:entry(root),attestors:[entry(attestor)],bootstrap:{nodeSha256:"3".repeat(64),bundleSha256:"4".repeat(64),manifestSha256:"b".repeat(64)}};
  const grant:any={contract:"NALANDA_BUILD_AUTHORIZATION_V1",namespace:"PRODUCTION",generation:1,authorityId:registration.authority.id,attestorId:registration.attestors[0].id,operation:"BUILD_SCAN_ONLY_NOT_ADMITTED",issuedAt:now-1000,expiresAt:now+60000,identity:{...identity},workflowRef:observed.workflowRef,workflowSha:observed.workflowSha,subjectSha256:"5".repeat(64),recipeSha256:observed.recipeSha256,lockSha256:observed.lockSha256,materialsSha256:"6".repeat(64),toolPins:Object.fromEntries(TOOL_NAMES.map(n=>[n,{sha256:"7".repeat(64),archiveSha256:"8".repeat(64),version:"TEST-ONLY"}])),imagesSha256:"9".repeat(64),databasesSha256:"0".repeat(64)};
  const envelope=()=>{const bytes=Buffer.from(JSON.stringify(grant));return Buffer.from(JSON.stringify({payload:bytes.toString("base64url"),signature:sign(null,bytes,root.privateKey).toString("base64url")}));};
  return {now,root,attestor,registration,grant,observed,envelope,resolve:()=>resolveInputPolicy(registration,envelope(),observed,now)};
@@ -40,4 +40,34 @@ describe("finite prepared material recipes",()=>{
  it("creates finite snapshot acquisition with signature verification and no shared cache",()=>{const result=materialAcquisitionRecipe(original,{snapshot:"20261001T000000Z",packages:[{name:"ca-certificates",version:"1"},{name:"openssl",version:"1"}]}).toString();expect(result).toContain("RUN --network=none apt-get --no-download");expect(result).toContain("material-replay.mjs");expect(result).not.toContain("apt-get update");expect(result.split("\n").filter(x=>x.startsWith("RUN ")).every(x=>x.startsWith("RUN --network=none "))).toBe(true);expect(result).not.toContain("type=cache");expect(result).not.toContain("allow-unauthenticated");});
  it.each(["latest","20261001;curl"])("rejects unpinned/injected snapshot %s",snapshot=>expect(()=>materialAcquisitionRecipe(original,{snapshot,packages:[]})).toThrow());
  it("rejects external URL acquisition before network",async()=>{await expect(acquireMaterialBlob("https://example.invalid/a","a".repeat(64),10,path.resolve("."))).rejects.toThrow("MATERIAL_DOWNLOAD_INVALID");});
+});
+
+describe("native architecture-bound production registration, TEST ONLY",()=>{
+ it.each([
+  ["x64","amd64","scripts/portable/product-trust-registration-amd64.json"],
+  ["arm64","arm64","scripts/portable/product-trust-registration-arm64.json"]
+ ])("selects only the fixed committed registration for native %s",(cpu,architecture,relative)=>{
+  const selected=nativeProductionRegistration(cpu);expect(selected).toEqual({architecture,relative});expect(Object.isFrozen(selected)).toBe(true);
+ });
+ it.each(["","amd64","ARM64","../arm64","constructor","riscv64","arm"])("refuses unsupported or path-like native identity %s",cpu=>expect(()=>nativeProductionRegistration(cpu)).toThrow("PRODUCTION_ARCHITECTURE_MISMATCH"));
+ it.each(["amd64","arm64"])("keeps the committed %s authority unregistered",architecture=>{
+  expect(JSON.parse(readFileSync("scripts/portable/product-trust-registration-"+architecture+".json","utf8"))).toBeNull();
+ });
+ it("resolves the independently signed arm64 subject only with its explicit architecture registration",()=>{
+  const f=setup();f.registration.architecture="arm64";f.observed.identity.architecture="arm64";f.grant.identity.architecture="arm64";
+  const policy=f.resolve();expect(policy.identity.architecture).toBe("arm64");expect(policy.publicKey).toBe(f.registration.attestors[0].publicKey);
+ });
+ it("refuses another architecture registration before its authority can grant the observed subject",()=>{
+  const f=setup();f.registration.architecture="arm64";expect(f.resolve).toThrow("PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH");
+ });
+ it("a matching grant and observed arm64 identity cannot borrow the amd64 registration",()=>{
+  const f=setup();f.observed.identity.architecture="arm64";f.grant.identity.architecture="arm64";
+  expect(f.resolve).toThrow("PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH");
+ });
+ it("refuses an unscoped legacy registration even when its signature and subject match",()=>{
+  const f=setup();(f.registration as any).contract="NALANDA_BUILD_AUTHORITY_V1";expect(f.resolve).toThrow("PRODUCTION_REGISTRATION_INVALID");
+ });
+ it("requires the explicit architecture field rather than inferring it from the grant",()=>{
+  const f=setup();delete (f.registration as any).architecture;expect(f.resolve).toThrow();
+ });
 });

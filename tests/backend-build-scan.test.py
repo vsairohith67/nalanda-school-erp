@@ -505,4 +505,75 @@ class PublicPreflightDiagnosticTests(unittest.TestCase):
                              self.generic + ('BUILD_SCAN_PREFLIGHT_GUARD=PRIOR_MATERIAL_CHANGED',))
             self.assertEqual(q.preflight_refusal_lines(ValueError('fixture-private')), self.generic)
 
+class NativeArchitectureRegistrationTests(unittest.TestCase):
+    def test_fixed_registration_names_only(self):
+        self.assertEqual(q.production_registration_filename('amd64'), 'product-trust-registration-amd64.json')
+        self.assertEqual(q.production_registration_filename('arm64'), 'product-trust-registration-arm64.json')
+
+    def test_unknown_or_path_like_registration_architecture_refuses(self):
+        for architecture in ('', 'x64', 'ARM64', '../arm64', 'constructor', None, []):
+            with self.subTest(architecture=architecture), self.assertRaisesRegex(ValueError, 'PRODUCTION_ARCHITECTURE_MISMATCH'):
+                q.production_registration_filename(architecture)
+
+    def run_fixture(self, architecture, registration=None, machine=None, committed=None):
+        import os
+        # Owned disposable public fixtures only; no accepted key/custody or child.
+        env={'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Linux','GITHUB_REPOSITORY':'vsairohith67/nalanda-school-erp','PORTABLE_CI_EXCEPTION':'OWNER_AUTHORIZED','EXPECTED_SHA':'a'*40,'TARGET_ARCHITECTURE':architecture,'GITHUB_RUN_ID':'1','GITHUB_RUN_ATTEMPT':'1','GITHUB_JOB':'backend-build-scan'}
+        with tempfile.TemporaryDirectory() as t:
+            fixture=Path(t)/'public-registration-source';fixture.mkdir()
+            for target in ('amd64','arm64'):
+                (fixture/q.production_registration_filename(target)).write_text('null\n', encoding='utf8')
+            # Deliberately non-null legacy data must never become a fallback.
+            (fixture/'product-trust-registration.json').write_text('{"PRIVATE_FIXTURE_MARKER":"LEGACY_MUST_NOT_BE_READ"}\n', encoding='utf8')
+            selected=q.production_registration_filename(architecture)
+            if registration is not None:
+                (fixture/selected).write_text(json.dumps(registration)+'\n', encoding='utf8')
+            selected_bytes=(fixture/selected).read_bytes()
+            seen=[]
+            def git(arguments):
+                seen.append(arguments)
+                if arguments==['git','rev-parse','HEAD']:return b'a'*40
+                if arguments==['git','status','--porcelain']:return b''
+                if arguments==['git','show','a'*40+':scripts/portable/'+selected]:
+                    return selected_bytes if committed is None else committed
+                raise AssertionError('UNEXPECTED_GIT_OR_SHARED_REGISTRATION_READ')
+            previous=Path.cwd()
+            try:
+                os.chdir(t)
+                with patch.dict(q.os.environ,env,clear=True),patch.object(q,'__file__',str(fixture/'backend-build-scan.py')),patch.object(q.platform,'system',return_value='Linux'),patch.object(q.platform,'machine',return_value=machine or {'amd64':'x86_64','arm64':'aarch64'}[architecture]),patch.object(q.os,'getuid',return_value=1000,create=True),patch.object(q.subprocess,'check_output',side_effect=git),patch.object(q.subprocess,'Popen',side_effect=AssertionError('CHILD_FORBIDDEN')),patch.object(q,'request',side_effect=AssertionError('NETWORK_FORBIDDEN')):
+                    result=q.run()
+                return result,json.loads(Path('backend-build-scan-result.json').read_bytes()),seen
+            finally:
+                os.chdir(previous)
+
+    def test_both_null_registrations_refuse_without_legacy_fallback_or_child(self):
+        for architecture in ('amd64','arm64'):
+            with self.subTest(architecture=architecture):
+                code,result,seen=self.run_fixture(architecture)
+                self.assertEqual(code,1)
+                self.assertEqual(result['architecture'],architecture)
+                self.assertEqual(result['result'],'PRODUCTION_INPUT_TRUST_UNREGISTERED')
+                self.assertEqual(result['processes'],[])
+                self.assertEqual(result['product'],'NOT_BUILT')
+                self.assertFalse(result['admitted'])
+                self.assertFalse(result['releaseCleared'])
+                self.assertFalse(any(a[:2]==['git','show'] for a in seen))
+
+    def test_spoofed_target_cannot_choose_another_native_registration(self):
+        with self.assertRaisesRegex(ValueError,'SOURCE_OR_NATIVE_ARCHITECTURE_INVALID'):
+            self.run_fixture('arm64',machine='x86_64')
+
+    def test_cross_architecture_registration_refuses_before_custody_or_child(self):
+        for architecture,other in (('amd64','arm64'),('arm64','amd64')):
+            with self.subTest(architecture=architecture),self.assertRaisesRegex(ValueError,'PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH'):
+                self.run_fixture(architecture,{'contract':'NALANDA_BUILD_AUTHORITY_V2','architecture':other})
+
+    def test_legacy_contract_cannot_supply_a_native_bootstrap(self):
+        with self.assertRaisesRegex(ValueError,'PRODUCTION_REGISTRATION_INVALID'):
+            self.run_fixture('amd64',{'contract':'NALANDA_BUILD_AUTHORITY_V1','architecture':'amd64'})
+
+    def test_selected_registration_is_bound_to_its_exact_committed_file(self):
+        with self.assertRaisesRegex(ValueError,'PRODUCTION_REGISTRATION_CHANGED'):
+            self.run_fixture('amd64',{'contract':'NALANDA_BUILD_AUTHORITY_V2','architecture':'amd64'},committed=b'null\n')
+
 if __name__=='__main__':unittest.main()

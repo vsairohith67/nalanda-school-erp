@@ -591,6 +591,12 @@ def inspect_runtime_base():
     return 1  # base-only or blocked/partial can never count as product qualification.
 
 
+def production_registration_filename(architecture):
+    # Only the already-validated native architecture selects a committed path.
+    check(isinstance(architecture, str) and architecture in ('amd64', 'arm64'), 'PRODUCTION_ARCHITECTURE_MISMATCH')
+    return {'amd64': 'product-trust-registration-amd64.json', 'arm64': 'product-trust-registration-arm64.json'}[architecture]
+
+
 def run(acquire=False):
     """Normal caller: independent pre-build contract, never base-only approval.
 
@@ -604,7 +610,8 @@ def run(acquire=False):
     check(re.fullmatch(r'[a-f0-9]{40}', source) and arch in ('amd64', 'arm64') and platform.machine() == {'amd64':'x86_64','arm64':'aarch64'}[arch], 'SOURCE_OR_NATIVE_ARCHITECTURE_INVALID')
     check(os.getenv('GITHUB_RUN_ID', '').isdigit() and os.getenv('GITHUB_RUN_ATTEMPT', '').isdigit() and os.getenv('GITHUB_JOB') == 'backend-build-scan', 'RUN_IDENTITY_REQUIRED')
     check(subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source and not subprocess.check_output(['git','status','--porcelain']), 'COMMITTED_CLEAN_SOURCE_REQUIRED')
-    registration = Path(__file__).with_name('product-trust-registration.json')
+    registration_name = production_registration_filename(arch)
+    registration = Path(__file__).with_name(registration_name)
     check(not registration.is_symlink() and registration.stat().st_size <= 16384, 'PRODUCTION_TRUST_REGISTRATION_UNSAFE')
     if json.loads(registration.read_bytes()) is None:
         # A fresh hosted checkout needs no tsx installation to report the actual
@@ -623,8 +630,10 @@ def run(acquire=False):
         'RUNNER_OS', 'GITHUB_REPOSITORY', 'PORTABLE_CI_EXCEPTION', 'EXPECTED_SHA',
         'TARGET_ARCHITECTURE', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_JOB',
         'RUNNER_TEMP', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA')}
-    check(subprocess.check_output(['git', 'show', source+':scripts/portable/product-trust-registration.json']).strip() == registration.read_bytes().strip(), 'PRODUCTION_REGISTRATION_CHANGED')
+    check(subprocess.check_output(['git', 'show', source+':scripts/portable/'+registration_name]).strip() == registration.read_bytes().strip(), 'PRODUCTION_REGISTRATION_CHANGED')
     trust = json.loads(registration.read_bytes())
+    check(isinstance(trust, dict) and trust.get('contract') == 'NALANDA_BUILD_AUTHORITY_V2', 'PRODUCTION_REGISTRATION_INVALID')
+    check(trust.get('architecture') == arch, 'PRODUCTION_REGISTRATION_ARCHITECTURE_MISMATCH')
     custody = Path(trust['custodyDirectory'])
     check(custody.is_absolute() and custody.resolve() == custody and not custody.is_symlink() and custody.is_dir() and custody.stat().st_uid == os.getuid() and custody.stat().st_mode & 0o077 == 0, 'PRODUCTION_BOOTSTRAP_CUSTODY_UNSAFE')
     bootstrap = trust['bootstrap']
