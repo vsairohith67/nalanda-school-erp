@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.nalandaps.qa.snapshot" android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+  <instrumentation android:name="com.nalandaps.qa.snapshot.SnapshotInstrumentation" android:targetPackage="com.nalandaps.qa.snapshot" android:functionalTest="true" android:handleProfiling="false" />
+  <application android:debuggable="true" android:testOnly="true" android:allowBackup="false" android:label="Synthetic native QA reader" />
+</manifest>
