@@ -322,6 +322,21 @@ export class Android {
     for (const forbidden of ["April fee", "Science lab supplies", "Hall booking", "Recent drafts"]) assert(!this.has(t, forbidden), "ANDROID_LOCKED_CONTENT_LEAK");
     return t;
   }
+  /** E/G cold launches need a fresh form, not activity-start completion. No gestures. */
+  async lockedForm() {
+    const budget=textBudget(),predicate="STATE_LOCKED_FORM_WAIT";
+    return this.step(predicate,()=>this.waitFor(tree=>{
+      // Plain read-only waits do not otherwise post-check in-flight capture expiry.
+      assert(Date.now()<budget.deadline,"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");
+      const headings=exactDisplay(tree,"Welcome back"),fields=androidInputFields(tree,"PIN");
+      assert(headings.length<=1,"ANDROID_TEXT_NOT_UNIQUE");
+      assert(fields.length<=1,"ANDROID_INPUT_NOT_UNIQUE");
+      if(headings.length===1)assert(rectangle(headings[0].bounds),"ANDROID_CONTROL_BOUNDS_INVALID");
+      if(fields.length===1){assert.equal(fields[0].enabled,"true","ANDROID_CONTROL_DISABLED");assert(rectangle(fields[0].bounds),"ANDROID_CONTROL_BOUNDS_INVALID");}
+      for(const forbidden of ["April fee","Science lab supplies","Hall booking","Recent drafts"])assert(!this.has(tree,forbidden),"ANDROID_LOCKED_CONTENT_LEAK");
+      return headings.length===1&&fields.length===1;
+    },predicate,undefined,budget));
+  }
   async unlock(pin: string) { await this.input(pin, true); await this.tap("Unlock app"); await this.text("Workspace"); await this.tap("Workspace"); await this.text("Recent drafts"); }
 }
 
@@ -359,7 +374,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.locked();
     await a.input(pin === "31415926" ? "27182818" : "31415926", true); await a.tap("Unlock app"); await a.text("App PIN was not accepted."); await a.locked();
     // Relaunch clears the typed field, not the genuine failed-attempt counter.
-    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.unlock(pin);
+    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(pin);
   });
   await record("G-reset-cancel-confirm", async () => {
     await a.tap("Security"); await a.tap("Reset app data"); await a.tap("Cancel"); await a.text("Reset app data");
@@ -367,7 +382,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     await a.tap("Security"); await a.tap("Reset app data"); await a.input("ERASE LOCAL DRAFTS"); await a.tap("Erase this app's local data"); await a.locked();
     const replacement=pin === "31415926" ? "27182818" : "31415926";
     await a.unlock(replacement); await a.text("0 items"); // unlock awaits the real reset barrier
-    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.unlock(replacement); await a.text("0 items");
+    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(replacement); await a.text("0 items");
   });
   await record("H-platform-accessibility-layout",async()=>{
     await a.tap("Lock");await a.locked();

@@ -901,3 +901,102 @@ it("NAVIGATION: typed Welcome-back value is never a locked-state authority",asyn
  f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
  await f.a.text("Recent drafts");expect(f.swipes()).toHaveLength(1);expect(f.captures()).toBe(2);
 });
+
+
+// UNIT/CONTRACT cold-launch preconditions only: synthetic hint transport, no device.
+const coldRestartPin=(change:Record<string,string>={})=>navigationFixtureField("","",{password:"true",...change}).replace(/ (?:text|content-desc|resource-id|hint)="[^"]*"/g,"");
+const coldRestartReady=(body=coldRestartPin())=>navigationFixtureTree(navigationFixtureText("Welcome back")+body);
+function coldRestartLoadingTree() {
+ const leaf=navigationFixtureNode({class:"android.view.View"});
+ const xml="<hierarchy>"+navigationFixtureNode({class:"android.widget.FrameLayout",bounds:"[0,0][400,800]"},navigationFixtureNode({class:"android.widget.LinearLayout",bounds:"[0,0][400,800]"},navigationFixtureNode({class:"android.webkit.WebView",bounds:"[0,0][400,800]"},leaf+leaf+leaf)))+"</hierarchy>";
+ const bytes=Buffer.from(xml),nonce="b5".repeat(16);
+ return parseHintBundle(["INSTRUMENTATION_RESULT: nps_protocol=NPS_NATIVE_HINT_TREE_V1",`INSTRUMENTATION_RESULT: nps_nonce=${nonce}`,"INSTRUMENTATION_RESULT: nps_status=PASS",`INSTRUMENTATION_RESULT: nps_payload=${bytes.toString("base64")}`,`INSTRUMENTATION_RESULT: nps_bytes=${bytes.length}`,`INSTRUMENTATION_RESULT: nps_sha256=${createHash("sha256").update(bytes).digest("hex")}`,"INSTRUMENTATION_CODE: -1",""].join("\n"),nonce);
+}
+function coldRestartJourneyFixture(scenario:"E-cold-restart-wrong-pin"|"G-reset-cancel-confirm") {
+ let state=scenario.startsWith("E")?"stopped":"workspace",typed="",launches=0,loadingReads=0,afterLaunchCaptures=0;
+ const calls:string[][]=[],typedValues:string[]=[],pinFocusCaptures:number[]=[],events:string[]=[];
+ const nav=navigationFixtureButton("Workspace",{bounds:"[10,720][90,760]"})+navigationFixtureButton("Security",{bounds:"[110,720][190,760]"})+navigationFixtureButton("Lock",{bounds:"[210,720][290,760]"});
+ const queue=navigationFixtureText("Recent drafts")+navigationFixtureText("0 items");
+ const a=new Android("source-only-adb","emulator-5580",root);
+ a.captureTreeUsing(async()=>{
+  afterLaunchCaptures++;events.push(`capture:${state}`);
+  if(state==="loading"&&++loadingReads===1)return coldRestartLoadingTree();
+  if(state==="loading")state="locked";
+  if(state==="locked"||state==="rejected")return navigationFixtureTree(navigationFixtureText("Welcome back")+coldRestartPin()+navigationFixtureButton("Unlock app",{bounds:"[120,240][280,280]",enabled:typed.length>=8?"true":"false"})+(state==="rejected"?navigationFixtureText("App PIN was not accepted."):""));
+  if(state==="confirm")return navigationFixtureTree(nav+navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS")+navigationFixtureButton("Cancel",{bounds:"[20,300][180,340]"})+navigationFixtureButton("Erase this app's local data",{bounds:"[200,300][380,340]"}));
+  if(state==="security")return navigationFixtureTree(nav+navigationFixtureButton("Reset app data",{bounds:"[20,200][180,240]"}));
+  return navigationFixtureTree(nav+queue);
+ });
+ a.run=async args=>{
+  calls.push([...args]);
+  if(args[1]==="am"&&args[2]==="force-stop"){state="stopped";typed="";}
+  if(args[1]==="am"&&args[2]==="start"){
+   launches++;afterLaunchCaptures=0;typed="";
+   state=scenario.startsWith("E")&&launches===1?"locked":"loading";events.push(`launch:${launches}`);
+  }
+  if(args[1]==="input"&&args[2]==="tap"){
+   const point=args.slice(3).join(",");
+   if(point==="200,150"){expect(state).not.toBe("loading");pinFocusCaptures.push(afterLaunchCaptures);}
+   else if(point==="200,260"){state=scenario.startsWith("E")&&launches===1?"rejected":"workspace";typed="";}
+   else if(point==="150,740")state="security";
+   else if(point==="250,740"){state="locked";typed="";}
+   else if(point==="100,220")state="confirm";
+   else if(point==="100,320")state="security";
+   else if(point==="290,320"){expect(typed).toBe("ERASE%sLOCAL%sDRAFTS");state="locked";typed="";}
+  }
+  if(args[1]==="input"&&args[2]==="text"){expect(state).not.toBe("loading");typed=args[3];typedValues.push(typed);events.push("input");}
+  return "";
+ };
+ return {a,calls,typedValues,pinFocusCaptures,events,launches:()=>launches};
+}
+it.each(["E-cold-restart-wrong-pin","G-reset-cancel-confirm"] as const)("COLD_RESTART: actual %s waits through a fresh empty form before strict independent PIN input",async scenario=>{
+ const f=coldRestartJourneyFixture(scenario);
+ await journey(f.a,pin,async(id,action)=>{if(id===scenario){f.a.beginScenario();await action();}});
+ expect(f.events).toContain("capture:loading");expect(f.pinFocusCaptures.at(-1)).toBe(3);expect(f.calls.filter(args=>args[2]==="swipe")).toEqual([]);
+ if(scenario.startsWith("E")){expect(f.launches()).toBe(2);expect(f.typedValues).toEqual(["31415926",pin]);}
+ else {expect(f.launches()).toBe(1);expect(f.typedValues).toEqual([pin,"ERASE%sLOCAL%sDRAFTS","31415926","31415926"]);}
+});
+it("COLD_RESTART: observed loading shape has no heading or field and requires a fresh ready tree without actions",async()=>{
+ let reads=0;const f=navigationFixtureAdapter(()=>++reads===1?coldRestartLoadingTree():coldRestartReady());
+ const initial=androidState((await import("@/apps/nalanda-cross-platform/tests/native/android")).nodes(coldRestartLoadingTree()));
+ expect(initial.appUi).toMatchObject({nodes:6,webViews:1,editableFields:0});expect(initial.states.LOCKED).toBe(false);expect(initial.passwordFields).toBe(0);
+ await f.a.lockedForm();expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);
+});
+it.each([
+ ["missing heading",()=>navigationFixtureTree(coldRestartPin())],
+ ["missing password field",()=>navigationFixtureTree(navigationFixtureText("Welcome back"))],
+] as const)("COLD_RESTART: %s stays negative and cannot renew the original deadline",async(_name,tree)=>{
+ let clock=0,reads=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {const f=navigationFixtureAdapter(()=>{if(++reads===1)return tree();clock=60000;return coldRestartReady();});const failure=await f.a.lockedForm().then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure).toMatchObject({predicate:"STATE_LOCKED_FORM_WAIT",cause:"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY",kind:"ASSERTION"});expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("COLD_RESTART: a late ready capture cannot pass or start another deadline",async()=>{
+ let clock=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {const f=navigationFixtureAdapter(()=>{clock=60000;return coldRestartReady();});const failure=await f.a.lockedForm().then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure).toMatchObject({predicate:"STATE_LOCKED_FORM_WAIT",cause:"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY",kind:"ASSERTION"});expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it.each([
+ ["duplicate PIN",()=>coldRestartReady(coldRestartPin()+coldRestartPin()),"ANDROID_INPUT_NOT_UNIQUE"],
+ ["disabled PIN",()=>coldRestartReady(coldRestartPin({enabled:"false"})),"ANDROID_CONTROL_DISABLED"],
+ ["zero-area PIN",()=>coldRestartReady(coldRestartPin({bounds:"[0,0][0,0]"})),"ANDROID_CONTROL_BOUNDS_INVALID"],
+ ["unsafe PIN bounds",()=>coldRestartReady(coldRestartPin({bounds:"[0,0][9007199254740992,100]"})),"ANDROID_CONTROL_BOUNDS_INVALID"],
+ ["duplicate heading",()=>navigationFixtureTree(navigationFixtureText("Welcome back")+navigationFixtureText("Welcome back")+coldRestartPin()),"ANDROID_TEXT_NOT_UNIQUE"],
+ ["invalid heading bounds",()=>navigationFixtureTree(navigationFixtureText("Welcome back").replace('[10,10][390,100]','[0,0][0,0]')+coldRestartPin()),"ANDROID_CONTROL_BOUNDS_INVALID"],
+ ["private locked content",()=>coldRestartReady(coldRestartPin()+navigationFixtureText("Recent drafts")),"ANDROID_LOCKED_CONTENT_LEAK"],
+] as const)("COLD_RESTART: %s is terminal without polling away a contradiction",async(_name,tree,cause)=>{
+ const f=navigationFixtureAdapter(tree);const failure=await f.a.lockedForm().then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe(cause);expect(failure.kind).toBe("ASSERTION");expect(failure.acquisitionFailures).toBe(0);expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED","QA_PROCESS_FAILED_OR_CANCELLED"])("COLD_RESTART: %s capture failure preserves its original priority and never acts",async code=>{
+ const a=new Android("source-only-adb","emulator-5580",root),calls:string[][]=[];let captures=0;
+ a.captureTreeUsing(async()=>{captures++;throw Error(code);});a.run=async args=>{calls.push([...args]);return "";};
+ const failure=await a.lockedForm().then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>a.failure(error));
+ expect(failure).toMatchObject(code==="QA_PROCESS_RETENTION_FAILED"?{cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION"}:code==="QA_PROCESS_GROUP_UNRECONCILED"?{cause:"CHILD_GROUP_UNRECONCILED",kind:"CHILD_PROCESS"}:{cause:"CHILD_EXECUTION_FAILED",kind:"CHILD_PROCESS"});expect(captures).toBe(1);expect(calls).toEqual([]);excluded(failure);
+});
+it.each(["missing","duplicate"])("COLD_RESTART: ready discovery lends no cached PIN authority to a later %s action capture",async mode=>{
+ let reads=0;const f=navigationFixtureAdapter(()=>++reads===1?coldRestartReady():coldRestartReady(mode==="missing"?"":coldRestartPin()+coldRestartPin()));
+ await f.a.lockedForm();const failure=await f.a.input(pin,true).then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure).toMatchObject({predicate:"PIN_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+});
