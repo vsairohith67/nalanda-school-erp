@@ -125,7 +125,8 @@ async function createActors(client: PrismaClient) {
   for (const role of ["DIRECTOR", "PRINCIPAL"] as const) {
     const id = `${PREFIX}-${role.toLowerCase()}`;
     const user = await client.user.create({ data: { id, name: `${PREFIX} ${role}`, username: id.toLowerCase(), passwordHash, role, isActive: true, lifecycleStatus: "ACTIVE", designation: role } });
-    const assignment = await client.userRoleAssignment.create({ data: { id: `${id}-assignment`, publicKey: `${PREFIX}-${role.toLowerCase()}-assignment`, userId: user.id, role, status: "ACTIVE", reason: "IMPORT1A copied-database synthetic actor", assignedByUserId: user.id, activeKey: `${user.id}:${role}` } });
+    // Give only these synthetic actors an explicit active validity window.
+    const assignment = await client.userRoleAssignment.create({ data: { id: `${id}-assignment`, publicKey: `${PREFIX}-${role.toLowerCase()}-assignment`, userId: user.id, role, status: "ACTIVE", validFrom: new Date(0), validUntil: null, reason: "IMPORT1A copied-database synthetic actor", assignedByUserId: user.id, activeKey: `${user.id}:${role}` } });
     const session = await createPersistedSession(client, user, new Headers());
     result[role.toLowerCase()] = { sessionId: session.sessionId, user: { id: user.id, name: user.name, username: user.username, email: user.email, designation: user.designation, role, roleAssignmentId: assignment.id, authorizationVersion: user.authorizationVersion, mustChangePassword: user.mustChangePassword, guardianId: null } };
   }
