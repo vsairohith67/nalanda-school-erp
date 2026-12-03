@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, afterEach, afterAll, describe, it, expect, vi } from "vitest";
+import { beforeAll, beforeEach, afterEach, afterAll, describe, it, expect, vi, type TestContext } from "vitest";
 import { PrismaClient } from "@prisma/client";
 import { randomUUID, randomBytes, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, rmSync, readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
@@ -21,6 +21,8 @@ import { configuredTrace } from "./helpers/service-trace";
 import { mutateNamedUser } from "../lib/iam/users";
 import { hashPassword } from "../lib/password";
 import { operationPolicy } from "../lib/security-resilience";
+import { NativeGovernanceFixtureLifetime } from "./helpers/native-governance-fixture-lifetime";
+import type { NativeReferenceFixtureScope } from "./helpers/native-reference-fixture-lifetime";
 
 // ISOLATED_SERVICE_OR_ROUTE: generated protocol inputs, real crypto, sessions,
 // MFA, step-up, permission, credential validators and transactions. No server,
@@ -43,13 +45,31 @@ vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => ({ value: ha
 const trace = configuredTrace("native"); harness.trace = trace;
 const root = mkdtempSync(path.join(tmpdir(), "nalanda-session-governance-")), identity = lstatSync(root), schema = `nsg_${randomUUID().replaceAll("-", "")}`, postgres = process.env.DATABASE_PROVIDER === "postgresql";
 let db: PrismaClient;
-let caseSpan = 0;
+const fixtureLifetime = new NativeGovernanceFixtureLifetime();
+const caseSpans = new WeakMap<TestContext["task"], number>();
+function finishCase(task: TestContext["task"]) {
+  const span = caseSpans.get(task);
+  if (span === undefined) return; // Admission refusal owns no span to close.
+  const state = task.result?.state;
+  if (state !== "pass" && state !== "fail") throw Error("NATIVE_GOVERNANCE_RESULT_UNSETTLED");
+  trace.end(span, state === "fail"); trace.result(state);
+  caseSpans.delete(task);
+}
 beforeEach(context => {
-  caseSpan = trace.begin("test_case");
-  const purpose = context.task.name.startsWith("audit failure rolls back") ? "DECLARED_ROLLBACK_AND_ROUTE_CONTROL" : context.task.name.startsWith("reauthorizes absent/inactive") ? "EXPLICIT_DENY_CONTROL" : "GOVERNANCE_CONTROLS";
-  trace.emit("TEST_CONTRACT", "test_case", caseSpan, 0, null, { case: trace.label(context.task.id), purpose });
+  fixtureLifetime.assertIdle(); // Before trace/global/harness setup for another case.
+  const task = context.task, span = trace.begin("test_case");
+  caseSpans.set(task, span);
+  const purpose = task.name.startsWith("audit failure rolls back") ? "DECLARED_ROLLBACK_AND_ROUTE_CONTROL" : task.name.startsWith("reauthorizes absent/inactive") ? "EXPLICIT_DENY_CONTROL" : "GOVERNANCE_CONTROLS";
+  trace.emit("TEST_CONTRACT", "test_case", span, 0, null, { case: trace.label(task.id), purpose });
 });
-afterEach(context => { trace.end(caseSpan, context.task.result?.state === "fail"); trace.result(context.task.result?.state); });
+afterEach(context => {
+  // The observed table's one existing finish hook owns both actual body
+  // settlement and this original task's trace. Other cases keep afterEach close.
+  if (!fixtureLifetime.owns(context.task)) finishCase(context.task);
+});
+function fixtureStep<T>(scope: NativeReferenceFixtureScope | undefined, action: () => Promise<T>, phase?: Parameters<NativeReferenceFixtureScope["step"]>[1]) {
+  return scope ? scope.step(action, phase) : action();
+}
 const opaque = () => randomBytes(32).toString("base64url");
 beforeAll(async () => {
   const span = trace.begin("setup");
@@ -71,34 +91,39 @@ beforeAll(async () => {
   trace.end(span);
   } catch (error) { trace.end(span, true); trace.result("fail"); throw error; }
 }, 60_000);
-afterAll(async () => {
+afterAll(() => fixtureLifetime.close(async () => {
   const span = trace.begin("cleanup");
   try {
   if (db) { if (postgres) await db.$executeRawUnsafe(`DROP SCHEMA "${schema}" CASCADE`); await db.$disconnect(); }
   const current = lstatSync(root); expect(current.isSymbolicLink()).toBe(false); expect(current.ino).toBe(identity.ino); expect(current.dev).toBe(identity.dev); expect(path.dirname(path.resolve(root))).toBe(path.resolve(tmpdir())); rmSync(root, { recursive: true }); expect(existsSync(root)).toBe(false); trace.end(span);
   } catch (error) { trace.end(span, true); trace.result("fail"); throw error; } finally { vi.useRealTimers(); vi.unstubAllEnvs(); trace.close(); }
-});
-async function user(role = "SUPER_ADMIN") {
-  const u = await db.user.create({ data: { username: `synthetic-${randomUUID()}`, name: "SYNTHETIC service actor", role, passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", isActive: true, lifecycleStatus: "ACTIVE", mustChangePassword: false } });
-  // Establish already-effective fixture authority explicitly, rather than race
-  // the database-generated validFrom against the application's sign-in clock.
-  const assignment = await db.userRoleAssignment.create({ data: { userId: u.id, role, validFrom: new Date(Date.now() - 60_000), reason: "SYNTHETIC service preparation", activeKey: `${u.id}:${role}` } });
+}));
+async function user(role = "SUPER_ADMIN", scope?: NativeReferenceFixtureScope) {
+  // Only the dependent direct fixture writes share this commit. Actual session,
+  // MFA and native services remain independent after committed preparation.
+  const { u, assignment } = await fixtureStep(scope, () => db.$transaction(async tx => {
+    const u = await tx.user.create({ data: { username: `synthetic-${randomUUID()}`, name: "SYNTHETIC service actor", role, passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", isActive: true, lifecycleStatus: "ACTIVE", mustChangePassword: false } });
+    // Establish already-effective fixture authority explicitly, rather than race
+    // the database-generated validFrom against the application's sign-in clock.
+    const assignment = await tx.userRoleAssignment.create({ data: { userId: u.id, role, validFrom: new Date(Date.now() - 60_000), reason: "SYNTHETIC service preparation", activeKey: `${u.id}:${role}` } });
+    return { u, assignment };
+  }), "ROLE_FIXTURE");
   expect(assignment.validFrom.getTime() <= Date.now()).toBe(true);
-  const web = await createPersistedSession(db, u, new Headers());
-  const enrollment = await beginTotpEnrollment(db, { userId: u.id, displayName: "SYNTHETIC factor", accountLabel: "synthetic@example.invalid" });
-  const factor = await db.mfaAuthenticator.findUniqueOrThrow({ where: { publicKey: enrollment.factorHandle } });
-  await confirmTotpEnrollment(db, { userId: u.id, factorHandle: enrollment.factorHandle, token: generateTotpForSyntheticQa({ userId: u.id, authenticatorId: factor.id, secretEnvelope: factor.secretEnvelope! }), environment: boundAuthEnvironment() });
+  const web = await fixtureStep(scope, () => createPersistedSession(db, u, new Headers()), "WEB_SESSION");
+  const enrollment = await fixtureStep(scope, () => beginTotpEnrollment(db, { userId: u.id, displayName: "SYNTHETIC factor", accountLabel: "synthetic@example.invalid" }), "MFA_ENROLLMENT");
+  const factor = await fixtureStep(scope, () => db.mfaAuthenticator.findUniqueOrThrow({ where: { publicKey: enrollment.factorHandle } }), "MFA_READBACK");
+  await fixtureStep(scope, () => confirmTotpEnrollment(db, { userId: u.id, factorHandle: enrollment.factorHandle, token: generateTotpForSyntheticQa({ userId: u.id, authenticatorId: factor.id, secretEnvelope: factor.secretEnvelope! }), environment: boundAuthEnvironment() }), "MFA_CONFIRMATION");
   return { u, assignment, web, factor };
 }
 type Actor = Awaited<ReturnType<typeof user>>;
-async function grant(actor: Actor, id: string, action = nativeSessionRevocationAction(id), sessionId = actor.web.sessionId) {
+async function grant(actor: Actor, id: string, action = nativeSessionRevocationAction(id), sessionId = actor.web.sessionId, scope?: NativeReferenceFixtureScope) {
   const input = { userId: actor.u.id, sessionId, action, environment: boundAuthEnvironment() };
-  const challenge = await createStepUpChallenge(db, input);
-  const factor = await db.mfaAuthenticator.findUniqueOrThrow({ where: { id: actor.factor.id } });
+  const challenge = await fixtureStep(scope, () => createStepUpChallenge(db, input));
+  const factor = await fixtureStep(scope, () => db.mfaAuthenticator.findUniqueOrThrow({ where: { id: actor.factor.id } }));
   // Controlled service clock for TOTP only; never host clock or runtime evidence.
   const timestamp = Math.max(Date.now(), (factor.totpLastUsedStep! + 1) * 30_000);
   const response = generateTotpForSyntheticQa({ userId: actor.u.id, authenticatorId: factor.id, secretEnvelope: factor.secretEnvelope!, timestamp });
-  return (await completeStepUpChallenge(db, { ...input, challengeToken: challenge.challengeToken, factor: "TOTP", response, timestamp })).stepUpToken;
+  return (await fixtureStep(scope, () => completeStepUpChallenge(db, { ...input, challengeToken: challenge.challengeToken, factor: "TOTP", response, timestamp }))).stepUpToken;
 }
 async function native(actor: Actor, existing?: { keys: ReturnType<typeof generateKeyPairSync>; deviceId: string }) {
   const keys = existing?.keys ?? generateKeyPairSync("ed25519"), deviceId = existing?.deviceId ?? randomUUID(), publicSigningKey = keys.publicKey.export({ format: "jwk" });
@@ -119,13 +144,13 @@ async function native(actor: Actor, existing?: { keys: ReturnType<typeof generat
   return { keys, deviceId, tokens, signature };
 }
 type Native = Awaited<ReturnType<typeof native>>;
-const access = (n: Native, tokens = n.tokens) => resolveNativeSession(new Request("https://synthetic.invalid/api/native/v1/context", { headers: { "x-native-session": tokens.sessionId, authorization: `Bearer ${tokens.accessToken}` } })).then(() => true);
+const access = (n: Native, tokens = n.tokens, scope?: NativeReferenceFixtureScope) => fixtureStep(scope, () => resolveNativeSession(new Request("https://synthetic.invalid/api/native/v1/context", { headers: { "x-native-session": tokens.sessionId, authorization: `Bearer ${tokens.accessToken}` } })).then(() => true));
 async function refresh(n: Native, tokens = n.tokens) {
   const timestamp = String(Date.now()), proofNonce = opaque();
   return refreshNativeSession({ sessionId: tokens.sessionId, refreshToken: tokens.refreshToken, publicDeviceId: n.deviceId, timestamp, proofNonce, proof: n.signature(nativeRefreshProofMessage({ sessionId: tokens.sessionId, timestamp, proofNonce, refreshTokenHash: sha256Hex(tokens.refreshToken), publicDeviceId: n.deviceId, tokenVersion: tokens.tokenVersion })) });
 }
-const events = (id: string) => db.authSecurityEvent.findMany({ where: { eventType: NATIVE_ADMIN_REVOCATION_EVENT, subjectType: "NATIVE_SESSION", subjectId: id } });
-async function revoke(actor: Actor, n: Native, stepUpToken?: string) { return revokeGovernedNativeSession(db, actor.web.cookieValue, n.tokens.sessionId, { reason: "SYNTHETIC governed security action", stepUpToken: stepUpToken ?? await grant(actor, n.tokens.sessionId) }); }
+const events = (id: string, scope?: NativeReferenceFixtureScope) => fixtureStep(scope, () => db.authSecurityEvent.findMany({ where: { eventType: NATIVE_ADMIN_REVOCATION_EVENT, subjectType: "NATIVE_SESSION", subjectId: id } }));
+async function revoke(actor: Actor, n: Native, stepUpToken?: string, scope?: NativeReferenceFixtureScope) { return fixtureStep(scope, async () => revokeGovernedNativeSession(db, actor.web.cookieValue, n.tokens.sessionId, { reason: "SYNTHETIC governed security action", stepUpToken: stepUpToken ?? await grant(actor, n.tokens.sessionId, undefined, undefined, scope) })); }
 
 it("binds exact opaque targets, input allowlist and inherited rate/CSRF boundary", () => {
   const id = randomUUID(); expect(nativeSessionRevocationAction(id)).toBe(`NATIVE_SESSION_REVOKE_${id.replaceAll("-", "").toUpperCase()}`);
@@ -198,22 +223,27 @@ it("normal IAM refuses individual override of the reserved native permission wit
   expect((await db.user.findUniqueOrThrow({ where: { id: admin.u.id } })).authorizationVersion).toBe(targetUser.authorizationVersion);
   expect(await resolvePersistedSession(db, admin.web.cookieValue)).not.toBeNull(); await access(target);
 });
-it.each(["missing", "expired", "revoked", "replayed", "wrong-target", "wrong-action", "wrong-actor", "wrong-web-session", "wrong-environment"] as const)("rejects %s step-up on an independently authorized native target", async (scenario) => {
-  let token = "missing";
-  if (scenario === "wrong-target") token = await grant(admin, randomUUID());
-  else if (scenario === "wrong-action") token = await grant(admin, target.tokens.sessionId, "OTHER_GOVERNED_ACTION");
-  else if (scenario === "wrong-actor") token = await grant(await user(), target.tokens.sessionId);
-  else if (scenario === "wrong-web-session") token = await grant(admin, target.tokens.sessionId, undefined, (await createPersistedSession(db, admin.u, new Headers())).sessionId);
-  else if (scenario !== "missing") {
-    token = await grant(admin, target.tokens.sessionId);
-    const change = scenario === "expired" ? { expiresAt: new Date(0) } : scenario === "revoked" ? { revokedAt: new Date() } : scenario === "replayed" ? { usedAt: new Date() } : null;
-    if (change) await db.stepUpGrant.update({ where: { id: token.split(".")[0] }, data: change });
-  }
-  try {
-    if (scenario === "wrong-environment") vi.stubEnv("AUTH_BOUND_ENVIRONMENT", "OTHER_ENVIRONMENT");
-    await expect(revoke(admin, target, token)).rejects.toThrow("STEP_UP_REQUIRED");
-  } finally { vi.stubEnv("AUTH_BOUND_ENVIRONMENT", "SYNTHETIC_SERVICE"); }
-  expect(await events(target.tokens.sessionId)).toHaveLength(0); await access(target);
+it.for(["missing", "expired", "revoked", "replayed", "wrong-target", "wrong-action", "wrong-actor", "wrong-web-session", "wrong-environment"] as const)("rejects %s step-up on an independently authorized native target", (scenario, context) => {
+  // Snapshot the already-established target/actor before the first body await.
+  const actor = admin, selectedTarget = target, task = context.task;
+  return fixtureLifetime.run(context, async scope => {
+    let token = "missing";
+    if (scenario === "wrong-target") token = await grant(actor, randomUUID(), undefined, undefined, scope);
+    else if (scenario === "wrong-action") token = await grant(actor, selectedTarget.tokens.sessionId, "OTHER_GOVERNED_ACTION", undefined, scope);
+    else if (scenario === "wrong-actor") token = await grant(await user("SUPER_ADMIN", scope), selectedTarget.tokens.sessionId, undefined, undefined, scope);
+    else if (scenario === "wrong-web-session") token = await grant(actor, selectedTarget.tokens.sessionId, undefined, (await scope.step(() => createPersistedSession(db, actor.u, new Headers()), "WEB_SESSION")).sessionId, scope);
+    else if (scenario !== "missing") {
+      token = await grant(actor, selectedTarget.tokens.sessionId, undefined, undefined, scope);
+      const change = scenario === "expired" ? { expiresAt: new Date(0) } : scenario === "revoked" ? { revokedAt: new Date() } : scenario === "replayed" ? { usedAt: new Date() } : null;
+      if (change) await scope.step(() => db.stepUpGrant.update({ where: { id: token.split(".")[0] }, data: change }));
+    }
+    try {
+      scope.checkpoint();
+      if (scenario === "wrong-environment") vi.stubEnv("AUTH_BOUND_ENVIRONMENT", "OTHER_ENVIRONMENT");
+      await expect(revoke(actor, selectedTarget, token, scope)).rejects.toThrow("STEP_UP_REQUIRED");
+    } finally { vi.stubEnv("AUTH_BOUND_ENVIRONMENT", "SYNTHETIC_SERVICE"); }
+    expect(await events(selectedTarget.tokens.sessionId, scope)).toHaveLength(0); await access(selectedTarget, undefined, scope);
+  }, () => finishCase(task));
 });
 it("conceals unknown or corrupted relationships without consuming a grant or transitioning", async () => {
   const foreign = await user("ACCOUNTANT");

@@ -387,8 +387,13 @@ it("1B measures 50/800 cohorts, short/maximum 366-day reads and 2000-row bound",
       expect(report.summary.population).toBe(size);expect(reportQueries).toBeLessThan(100);expect(queries-detailQueries).toBeLessThan(100);expect(report).not.toHaveProperty("attendance");expect(detail.attendance!.dates.length).toBe(query.from==="2023-04-01"?366:20);
     }
   }
-  await db.student.createMany({data:Array.from({length:1201},(_,i)=>({id:`limit-${i}`,admissionNo:`SYN-LIMIT-${i}`,studentName:"SYNTHETIC LIMIT",fatherName:"PRIVATE",phone1:"PRIVATE",academicYear:pastYear,className:"7",section:"A"}))});
-  await db.academicYearEnrollment.createMany({data:Array.from({length:1200},(_,i)=>({studentId:`limit-${i}`,academicYear:pastYear,className:"7",section:"A",enrollmentDate:date("2023-04-01")}))});
+  // These deterministic parent/child fixture batches need one preparation commit.
+  // Preserve their FK order; the real 2000/2001-row service reads stay after it.
+  const limitFixture=await db.$transaction([
+    db.student.createMany({data:Array.from({length:1201},(_,i)=>({id:`limit-${i}`,admissionNo:`SYN-LIMIT-${i}`,studentName:"SYNTHETIC LIMIT",fatherName:"PRIVATE",phone1:"PRIVATE",academicYear:pastYear,className:"7",section:"A"}))}),
+    db.academicYearEnrollment.createMany({data:Array.from({length:1200},(_,i)=>({studentId:`limit-${i}`,academicYear:pastYear,className:"7",section:"A",enrollmentDate:date("2023-04-01")}))}),
+  ]);
+  expect(limitFixture.map(result=>result.count)).toEqual([1201,1200]);
   expect((await execute(db,actor,past)).summary.population).toBe(2000);
   await db.academicYearEnrollment.create({data:{studentId:"limit-1200",academicYear:pastYear,className:"7",section:"A",enrollmentDate:date("2023-04-01")}});
   await expect(execute(db,actor,past)).rejects.toMatchObject({code:"RANGE_TOO_LARGE"});
