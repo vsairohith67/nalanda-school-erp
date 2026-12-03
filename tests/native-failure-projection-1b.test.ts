@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import {afterAll,afterEach,expect,it,vi} from "vitest";
 import {Android,appId,journey} from "@/apps/nalanda-cross-platform/tests/native/android";
+import {parseHintBundle} from "@/apps/nalanda-cross-platform/tests/native/android-hint-reader";
 import {appleJourneyDiagnostic,androidCause,androidState,androidInstallProjection,appleBuild,appleScenarioMarkers,appleDeviceQuerySupport,nativeIdentity,nativeScenarios,nativeVersions,processMetadata,swiftSource,appleProjectSource,type PublicSource} from "@/apps/nalanda-cross-platform/tests/native/diagnostics";
 import {appleInputBindings,processRecorder,ownedSimulatorId,retainNativeEvidence,androidSetupEvidence,installReadyAndroid,selectAppleTarget,appleOwnedState,appleDeviceQuery,appleQueriedOwnedState,appleSetupEvidence,appleAvailableRuntimes,verifyAppleAppearance,cleanupAppleTarget} from "@/apps/nalanda-cross-platform/tests/native/execute";
 import {producerProcess,type ProducerProcessObservation} from "@/scripts/portable/producer-process";
@@ -647,4 +648,256 @@ it.each([
  ["quoted framework error",secret+" Error Domain=XCTestErrorDomain Code=12",null],
 ])("recognizes only the fixed framework grammar for %s",(_label,line,category)=>{
  const actual=journeyDiagnostic(aBegin+"\n"+line);if(category===null){expect(actual.status).toBe("UNKNOWN");expect(actual.stdout.firstKnownDiagnostic).toBe(null);}else expect(actual.stdout.firstKnownDiagnostic).toEqual({category,context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});excluded(actual);
+});
+
+
+// UNIT/CONTRACT navigation only: complete synthetic XML and mocked ADB, no device.
+function navigationFixtureNode(change:Record<string,string>={},children?:string) {
+ const values={package:appId,class:"android.view.View",password:"false",focused:"false",clickable:"false",enabled:"true",bounds:"[10,10][390,100]",text:"","content-desc":"","resource-id":"",hint:"",...change};
+ const escape=(value:string)=>value.replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+ const attrs=Object.entries(values).map(([key,value])=>`${key}="${escape(value)}"`).join(" ");
+ return children===undefined?`<node ${attrs}/>`:`<node ${attrs}>${children}</node>`;
+}
+function navigationFixtureTree(body:string) {
+ const xml="<hierarchy>"+navigationFixtureNode({class:"android.widget.FrameLayout",bounds:"[0,0][400,800]"},navigationFixtureNode({class:"android.webkit.WebView",bounds:"[0,0][400,800]"},navigationFixtureNode({class:"android.webkit.WebView",bounds:"[0,0][400,800]"},body)))+"</hierarchy>";
+ const bytes=Buffer.from(xml),nonce="a4".repeat(16);
+ return parseHintBundle(["INSTRUMENTATION_RESULT: nps_protocol=NPS_NATIVE_HINT_TREE_V1",`INSTRUMENTATION_RESULT: nps_nonce=${nonce}`,"INSTRUMENTATION_RESULT: nps_status=PASS",`INSTRUMENTATION_RESULT: nps_payload=${bytes.toString("base64")}`,`INSTRUMENTATION_RESULT: nps_bytes=${bytes.length}`,`INSTRUMENTATION_RESULT: nps_sha256=${createHash("sha256").update(bytes).digest("hex")}`,"INSTRUMENTATION_CODE: -1", ""].join("\n"),nonce);
+}
+const navigationFixtureText=(text:string)=>navigationFixtureNode({class:"android.widget.TextView",text});
+const navigationFixtureButton=(text:string,change:Record<string,string>={})=>navigationFixtureNode({class:"android.widget.Button",text,clickable:"true",bounds:"[10,10][90,50]",...change});
+const navigationFixtureField=(id:string,hint:string,change:Record<string,string>={})=>navigationFixtureNode({class:"android.widget.EditText","resource-id":id,hint,bounds:"[100,120][300,180]",...change});
+function navigationFixtureAdapter(get:()=>string) {
+ const a=new Android("source-only-adb","emulator-5580",root),calls:string[][]=[];let captures=0;
+ a.captureTreeUsing(async()=>{captures++;return get();});
+ a.run=async args=>{calls.push([...args]);return "";};
+ return {a,calls,captures:()=>captures,swipes:()=>calls.filter(args=>args[2]==="swipe")};
+}
+const navigationDirection=(args:string[])=>Number(args[4])>Number(args[6])?"forward":"reverse";
+
+it("NAVIGATION: observes a fresh exact target after one bounded native swipe",async()=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureText("Recent drafts"):""));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ const tree=await f.a.text("Recent drafts");expect(f.a.has(tree,"Recent drafts")).toBe(true);
+ expect(f.captures()).toBe(2);expect(f.swipes()).toHaveLength(1);expect(f.swipes()[0]).toEqual(["shell","input","swipe","200","600","200","200","300"]);
+});
+it("NAVIGATION: same-node text and description deduplicate without movement",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureNode({class:"android.widget.TextView",text:"Recent drafts","content-desc":"Recent drafts"})));
+ await f.a.text("Recent drafts");expect(f.swipes()).toEqual([]);
+});
+it.each([
+ ["duplicate exact static target",navigationFixtureText("Recent drafts")+navigationFixtureText("Recent drafts"),"ANDROID_TEXT_NOT_UNIQUE"],
+ ["embedded label",navigationFixtureText("HARNESS_ONLY Recent drafts EXTRA"),"ANDROID_TEXT_TARGET_INELIGIBLE"],
+ ["editable value spoof",navigationFixtureField("","",{text:"Recent drafts"}),"ANDROID_TEXT_TARGET_INELIGIBLE"],
+] as const)("NAVIGATION: terminal %s is not acquisition recovery or movement",async(_name,body,cause)=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe(cause);expect(failure.acquisitionFailures).toBe(0);expect(f.captures()).toBe(1);expect(f.swipes()).toEqual([]);excluded(failure);
+});
+it.each(["10 items","20 items","100 items"])("NAVIGATION: visible nonzero queue %s is terminal without scrolling it away",async count=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Recent drafts")+navigationFixtureText(count)));
+ const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_EMPTY_QUEUE_NOT_ZERO");expect(failure.acquisitionFailures).toBe(0);expect(f.swipes()).toEqual([]);expect(f.captures()).toBe(1);excluded(failure);
+});
+it("NAVIGATION: ambiguous and duplicate zero labels do not gain another discovery budget",async()=>{
+ for(const [counts,cause] of [[["0 items","10 items"],"ANDROID_EMPTY_QUEUE_NOT_ZERO"],[["0 items","0 items"],"ANDROID_TEXT_NOT_UNIQUE"]] as const) {
+  const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Recent drafts")+counts.map(navigationFixtureText).join("")));
+  const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure.cause).toBe(cause);expect(f.swipes()).toEqual([]);expect(f.captures()).toBe(1);excluded(failure);
+ }
+});
+it.each([
+ ["duplicate",navigationFixtureButton("Security")+navigationFixtureButton("Security"),"ANDROID_CONTROL_NOT_UNIQUE"],
+ ["disabled",navigationFixtureButton("Security",{enabled:"false"}),"ANDROID_CONTROL_DISABLED"],
+ ["nonactionable",navigationFixtureButton("Security",{clickable:"false"}),"ANDROID_CONTROL_NOT_UNIQUE"],
+ ["editable text spoof",navigationFixtureField("","",{text:"Security",clickable:"true"}),"ANDROID_CONTROL_NOT_UNIQUE"],
+ ["zero bounds",navigationFixtureButton("Security",{bounds:"[0,0][0,0]"}),"ANDROID_CONTROL_NOT_VISIBLE"],
+] as const)("NAVIGATION: present %s control preserves strict refusal without a swipe",async(_name,body,cause)=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.tap("Security").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe(cause);expect(f.swipes()).toEqual([]);expect(f.calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: control recovery only acts on absence and uses a new capture",async()=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureButton("Security"):""));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.tap("Security");expect(f.captures()).toBe(2);expect(f.swipes()).toHaveLength(1);expect(f.calls.at(-1)?.[2]).toBe("tap");
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED","QA_PROCESS_FAILED_OR_CANCELLED"])("NAVIGATION: %s gesture failure is terminal outside acquisition recovery",async code=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));f.a.run=async args=>{f.calls.push([...args]);throw Error(code);};
+ const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ const expected=code==="QA_PROCESS_RETENTION_FAILED"?["PRIVATE_RETENTION_FAILED","RETENTION"]:code==="QA_PROCESS_GROUP_UNRECONCILED"?["CHILD_GROUP_UNRECONCILED","CHILD_PROCESS"]:["CHILD_EXECUTION_FAILED","CHILD_PROCESS"];
+ expect(failure).toMatchObject({cause:expected[0],kind:expected[1]});expect(f.captures()).toBe(1);expect(f.swipes()).toHaveLength(1);expect(failure.acquisitionFailures).toBe(0);expect(failure.waitObservation?.negativeObservations).toBe(1);excluded(failure);
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED"])("NAVIGATION: %s capture failure cannot license movement",async code=>{
+ const a=new Android("source-only-adb","emulator-5580",root),calls:string[][]=[];let captures=0;
+ a.captureTreeUsing(async()=>{captures++;throw Error(code);});a.run=async args=>{calls.push([...args]);return "";};
+ const failure=await a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>a.failure(error));
+ expect(failure).toMatchObject(code==="QA_PROCESS_RETENTION_FAILED"?{cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION"}:{cause:"CHILD_GROUP_UNRECONCILED",kind:"CHILD_PROCESS"});expect(captures).toBe(1);expect(calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: predicate errors remain terminal rather than acquisition failures",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));
+ const failure=await f.a.wait(()=>{throw Error("ANDROID_TEXT_NOT_UNIQUE");},"HARNESS_PREDICATE").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_TEXT_NOT_UNIQUE");expect(failure.acquisitionFailures).toBe(0);expect(f.captures()).toBe(1);expect(f.swipes()).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: one original deadline refuses a late positive tree without another command",async()=>{
+ let clock=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {const f=navigationFixtureAdapter(()=>{clock=60000;return navigationFixtureTree(navigationFixtureText("Recent drafts"));});
+  const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: expiry during a gesture does not restart the wait or capture again",async()=>{
+ let clock=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {let captures=0;const f=navigationFixtureAdapter(()=>navigationFixtureTree(++captures>1?navigationFixtureText("Recent drafts"):""));
+  f.a.run=async args=>{f.calls.push([...args]);clock=60000;return "";};
+  const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(captures).toBe(1);expect(f.swipes()).toHaveLength(1);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: one discovery spends at most three swipes within its unchanged deadline",async()=>{
+ let clock=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {let captures=0;const f=navigationFixtureAdapter(()=>{if(++captures===4)clock=60000;return navigationFixtureTree("");});
+  const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(captures).toBe(4);expect(f.swipes()).toHaveLength(3);expect(f.swipes().every(args=>args.at(-1)==="300")).toBe(true);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: heading and zero counter use one discovery rather than nested waits",async()=>{
+ let clock=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {let captures=0;const f=navigationFixtureAdapter(()=>{if(++captures===4)clock=60000;return navigationFixtureTree("");});
+  const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+  expect(failure.predicate).toBe("STATE_EMPTY_QUEUE_WAIT");expect(captures).toBe(4);expect(f.swipes()).toHaveLength(3);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: known valid field uses its strict identity before unrelated unknown fields",async()=>{
+ const body=navigationFixtureField("draft-purpose","Student, vendor or purpose")+navigationFixtureField("","",{text:"HARNESS_ONLY_UNKNOWN_VALUE"});
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));await f.a.input("Synthetic purpose",false,"Student, vendor or purpose");
+ expect(f.swipes()).toEqual([]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([["shell","input","text","Synthetic%spurpose"]]);
+});
+it.each([
+ ["unknown typed resemblance",navigationFixtureField("","",{text:"Amount (₹)"})],
+ ["legacy placeholder only",navigationFixtureField("","0.00")],
+ ["cross-kind conflict",navigationFixtureField("draft-amount","Student, vendor or purpose")],
+] as const)("NAVIGATION: absent field plus %s is a barrier, not permission to move",async(_name,body)=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("1.00",false,"Amount (₹)").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_INPUT_NOT_UNIQUE");expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each([
+ ["duplicate",navigationFixtureField("draft-purpose","Student, vendor or purpose")+navigationFixtureField("draft-purpose","Student, vendor or purpose"),"ANDROID_INPUT_NOT_UNIQUE"],
+ ["disabled",navigationFixtureField("draft-purpose","Student, vendor or purpose",{enabled:"false"}),"ANDROID_CONTROL_DISABLED"],
+ ["invalid bounds",navigationFixtureField("draft-purpose","Student, vendor or purpose",{bounds:"[0,0][0,0]"}),"ANDROID_CONTROL_NOT_VISIBLE"],
+] as const)("NAVIGATION: requested %s field is terminal without searching away its evidence",async(_name,body,cause)=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe(cause);expect(f.calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: PIN absence retains the original one-capture uniqueness failure",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input(pin,true).then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.predicate).toBe("PIN_FIELD_UNIQUE");expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: named-field search is bidirectional with a single three-swipe cap",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_INPUT_NOT_UNIQUE");expect(f.captures()).toBe(4);expect(f.swipes().map(navigationDirection)).toEqual(["reverse","forward","forward"]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: reset confirmation is revealed by native movement then exact identity",async()=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS"):""));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.input("ERASE LOCAL DRAFTS");expect(f.swipes().map(navigationDirection)).toEqual(["forward"]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([["shell","input","text","ERASE%sLOCAL%sDRAFTS"]]);
+});
+it("NAVIGATION: post-C queue/banner movement does not strand exact F purpose and amount fields",async()=>{
+ let state="top";const calls:string[][]=[];
+ const nav=navigationFixtureButton("Workspace",{bounds:"[10,720][90,760]"})+navigationFixtureButton("Security",{bounds:"[110,720][190,760]"})+navigationFixtureButton("Lock",{bounds:"[210,720][290,760]"});
+ const queue=navigationFixtureText("Recent drafts")+navigationFixtureText("0 items");
+ const notice="Connect once and download current reference data before creating an offline draft.";
+ const body=()=>{
+  if(state==="queue"||state==="retained")return queue;
+  if(state==="banner"||state==="top"||state==="security-top")return navigationFixtureText("No remote server is configured.");
+  if(state==="security-end")return navigationFixtureButton("No remote server configured",{enabled:"false",clickable:"false"})+navigationFixtureButton("Download encrypted reference data",{enabled:"false",clickable:"false"});
+  if(state==="purpose")return navigationFixtureField("draft-purpose","Student, vendor or purpose");
+  if(state==="amount"||state==="save-bottom")return navigationFixtureField("draft-amount","Amount (₹)")+navigationFixtureButton("Save encrypted draft",{bounds:"[10,220][150,260]"});
+  if(state==="refusal")return navigationFixtureText(notice);
+  throw Error("HARNESS_UNKNOWN_NAVIGATION_STATE");
+ };
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(nav+body()));
+ f.a.run=async args=>{
+  calls.push([...args]);
+  if(args[2]==="swipe") {
+   const transitions:Record<string,string>={top:"queue",queue:"banner","security-top":"security-end",retained:"purpose",purpose:"amount","save-bottom":"refusal",refusal:"queue"};
+   const next=transitions[state];if(!next)throw Error("HARNESS_UNEXPECTED_NAVIGATION");state=next;
+  }else if(args[2]==="tap") {
+   if(args[3]==="150"&&args[4]==="740")state="security-top";
+   else if(args[3]==="50"&&args[4]==="740")state="retained";
+   else if(args[3]==="80"&&args[4]==="240")state="save-bottom";
+  }
+  return "";
+ };
+ await f.a.text("Recent drafts");await f.a.text("0 items");await f.a.text("No remote server is configured.");
+ await f.a.tap("Security");const disabled=await f.a.text("No remote server configured");
+ for(const label of ["No remote server configured","Download encrypted reference data"])expect(disabled.some(n=>n.text===label&&n.enabled==="false")).toBe(true);
+ await f.a.tap("Workspace");await f.a.input("Synthetic purpose",false,"Student, vendor or purpose");await f.a.input("1.00",false,"Amount (₹)");await f.a.tap("Save encrypted draft");await f.a.text(notice);await f.a.text("0 items");
+ expect(calls.filter(args=>args[2]==="swipe").map(navigationDirection)).toEqual(["forward","reverse","forward","reverse","forward","reverse","forward"]);
+ expect(calls.filter(args=>args[2]==="text")).toEqual([["shell","input","text","Synthetic%spurpose"],["shell","input","text","1.00"]]);
+ expect(state).toBe("queue");
+});
+
+
+it("NAVIGATION: adjacent heading and counter share the original deadline and require a fresh tree",async()=>{
+ let clock=0,captures=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {const f=navigationFixtureAdapter(()=>{captures++;clock=captures===1?59999:60000;return navigationFixtureTree(navigationFixtureText("Recent drafts")+(captures===1?"":navigationFixtureText("0 items")));});
+  await f.a.text("Recent drafts");
+  const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_RENEWED_QUEUE_DEADLINE");},error=>f.a.failure(error));
+  expect(failure.predicate).toBe("STATE_EMPTY_QUEUE_WAIT");expect(failure.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(captures).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: adjacent heading and counter cannot renew a spent three-swipe cap",async()=>{
+ let captures=0,swipes=0;const f=navigationFixtureAdapter(()=>{captures++;return navigationFixtureTree(captures<4?"":navigationFixtureText("Recent drafts")+(captures>=6?navigationFixtureText("0 items"):""));});
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe"&&++swipes>3)throw Error("HARNESS_RENEWED_QUEUE_GESTURE_CAP");return "";};
+ await f.a.text("Recent drafts");await f.a.text("0 items");
+ expect(captures).toBe(6);expect(swipes).toBe(3);expect(f.swipes()).toHaveLength(3);
+});
+it("NAVIGATION: counter never accepts the preceding heading tree's cached zero",async()=>{
+ let captures=0;const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Recent drafts")+navigationFixtureText(++captures===1?"0 items":"10 items")));
+ await f.a.text("Recent drafts");const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_CACHED_ZERO_ACCEPTED");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_EMPTY_QUEUE_NOT_ZERO");expect(captures).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: movement disabled by heading acquisition failure stays disabled for counter",async()=>{
+ let captures=0;const f=navigationFixtureAdapter(()=>{captures++;if(captures===1)return "HARNESS_INVALID_ACQUISITION";return navigationFixtureTree(captures===3?"":navigationFixtureText("Recent drafts")+(captures>=4?navigationFixtureText("0 items"):""));});
+ f.a.run=async args=>{f.calls.push([...args]);throw Error("HARNESS_MOVEMENT_REGAINED_AFTER_CAPTURE_FAILURE");};
+ await f.a.text("Recent drafts");await f.a.text("0 items");expect(captures).toBe(4);expect(f.calls).toEqual([]);
+});
+it("NAVIGATION: unrelated read-only text cannot renew the heading-counter deadline",async()=>{
+ let clock=0,captures=0;const spy=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+ try {const f=navigationFixtureAdapter(()=>{captures++;clock=captures<3?59999:60000;return navigationFixtureTree(navigationFixtureText("Recent drafts")+navigationFixtureText("No remote server is configured.")+(captures===3?navigationFixtureText("0 items"):""));});
+  await f.a.text("Recent drafts");await f.a.text("No remote server is configured.");
+  const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_RENEWED_QUEUE_DEADLINE");},error=>f.a.failure(error));
+  expect(failure.cause).toBe("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");expect(captures).toBe(3);expect(f.calls).toEqual([]);excluded(failure);
+ }finally{spy.mockRestore();}
+});
+it("NAVIGATION: a successful actual control action or new scenario invalidates consumed queue context",async()=>{
+ const body=navigationFixtureText("Recent drafts")+navigationFixtureText("0 items")+navigationFixtureButton("Workspace");const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));
+ await f.a.text("Recent drafts");await f.a.text("0 items");const first=f.captures();
+ await expect(f.a.text("0 items")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(f.captures()).toBe(first);
+ await f.a.tap("Workspace");await f.a.text("Recent drafts");await f.a.text("0 items");
+ f.a.beginScenario();await f.a.text("Recent drafts");await f.a.text("0 items");expect(f.swipes()).toEqual([]);expect(f.calls.filter(args=>args[2]==="tap")).toHaveLength(1);
+});
+it.each(["[0,0][0,100]","[0,0][9007199254740992,100]","[100,0][10,100]","[0,0][300,0]"])("NAVIGATION: canonical static target invalid bounds %s cannot pass or reveal",async bounds=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureNode({class:"android.widget.TextView",text:"Recent drafts",bounds})));
+ const failure=await f.a.text("Recent drafts").then(()=>{throw Error("HARNESS_INVALID_TARGET_ACCEPTED");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_CONTROL_BOUNDS_INVALID");expect(failure.acquisitionFailures).toBe(0);expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each(["heading","counter"])("NAVIGATION: canonical zero discovery validates positive safe %s bounds",async target=>{
+ const bad="[0,0][0,100]";const body=navigationFixtureNode({class:"android.widget.TextView",text:"Recent drafts",bounds:target==="heading"?bad:"[10,10][300,100]"})+navigationFixtureNode({class:"android.widget.TextView",text:"0 items",bounds:target==="counter"?bad:"[10,110][300,180]"});
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.text("0 items").then(()=>{throw Error("HARNESS_INVALID_QUEUE_TARGET_ACCEPTED");},error=>f.a.failure(error));
+ expect(failure.cause).toBe("ANDROID_CONTROL_BOUNDS_INVALID");expect(f.calls).toEqual([]);excluded(failure);
+});
+it("NAVIGATION: canonical absent Unlock never reveals even when PIN is offscreen",async()=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Welcome back")));
+ const failure=await f.a.tap("Unlock app").then(()=>{throw Error("HARNESS_LOCKED_REVEAL_ALLOWED");},error=>f.a.failure(error));
+ expect(failure.predicate).toBe("CONTROL_UNLOCK_RESOLVE");expect(failure.cause).toBe("ANDROID_CONTROL_NOT_UNIQUE");expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+});
+it.each(["control","field","text","positive-text"])("NAVIGATION: fresh known locked scope bars %s reveal or unlocked-state credit",async target=>{
+ const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Welcome back")+(target==="positive-text"?navigationFixtureText("Recent drafts"):"")));
+ const action=target==="control"?f.a.tap("Security"):target==="field"?f.a.input("Synthetic purpose",false,"Student, vendor or purpose"):f.a.text("Recent drafts");
+ const failure=await action.then(()=>{throw Error("HARNESS_LOCKED_SCOPE_ACCEPTED");},error=>f.a.failure(error));
+ expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);expect(failure.acquisitionFailures).toBe(0);excluded(failure);
+});
+it("NAVIGATION: typed Welcome-back value is never a locked-state authority",async()=>{
+ let shown=false;const f=navigationFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureText("Recent drafts"):navigationFixtureField("draft-purpose","Student, vendor or purpose",{text:"Welcome back"})));
+ f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
+ await f.a.text("Recent drafts");expect(f.swipes()).toHaveLength(1);expect(f.captures()).toBe(2);
 });

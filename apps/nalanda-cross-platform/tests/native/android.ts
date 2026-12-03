@@ -16,7 +16,132 @@ export type UiNode = Record<string, string>;
 export function nodes(xml: string): UiNode[] {
   assert(xml.length < 2_000_000 && xml.includes("<hierarchy"), "ANDROID_ACCESSIBILITY_TREE_INVALID");
   const decode = (s: string) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-  return [...xml.matchAll(/<node\s+([^>]+)>/g)].map(m => Object.fromEntries([...m[1].matchAll(/([\w-]+)="([^"]*)"/g)].map(a => [a[1], decode(a[2])])));
+  const result=[...xml.matchAll(/<node\s+([^>]+)>/g)].map(m => Object.fromEntries([...m[1].matchAll(/([\w-]+)="([^"]*)"/g)].map(a => [a[1], decode(a[2])])));
+  rememberCapture(xml,result,decode);return result;
+}
+type Direction="forward"|"reverse";
+type TextBudget={deadline:number;swipes:number;movement:boolean};
+type QueueDiscovery={budget:TextBudget;phase:"heading-pending"|"heading-ready"|"counter-pending"|"complete"|"failed"};
+const textBudget=():TextBudget=>({deadline:Date.now()+60_000,swipes:0,movement:true});
+type Rect=Readonly<{left:number;top:number;right:number;bottom:number}>;
+type NodeProvenance=Readonly<{parent:UiNode|null;package:string;class:string;password:string;enabled:string;bounds:string}>;
+type Capture=Readonly<{members:readonly UiNode[];root:UiNode;metadata:ReadonlyMap<UiNode,NodeProvenance>}>;
+const captures=new WeakMap<UiNode[],Capture>();
+// Sidecar authority is published only after a whole balanced, single-own-root parse.
+// Legacy flat attrs remain unchanged even when structure cannot grant navigation.
+function rememberCapture(xml:string,rows:UiNode[],decode:(value:string)=>string) {
+  try {
+    if(!xml.startsWith("<hierarchy>")||!xml.endsWith("</hierarchy>")||rows.length===0||rows.length>1000)return;
+    const tags:string[]=[];let start=0,quote="";
+    for(let i=0;i<xml.length;i++) {
+      if(i===start&&xml[i]!=="<")return;
+      if(quote){if(xml[i]===quote)quote="";}
+      else if(xml[i]==='"'||xml[i]==="'")quote=xml[i];
+      else if(xml[i]===">"){tags.push(xml.slice(start,i+1));start=i+1;}
+    }
+    if(start!==xml.length||quote)return;
+    const metadata=new Map<UiNode,NodeProvenance>(),stack:UiNode[]=[];let at=0,opened=false,closed=false,root:UiNode|undefined;
+    const keys=["package","class","password","focused","clickable","enabled","bounds","text","content-desc","resource-id","hint"];
+    for(const tag of tags) {
+      if(tag==="<hierarchy>"){if(opened||closed)return;opened=true;continue;}
+      if(tag==="</hierarchy>"){if(!opened||closed||stack.length!==0)return;closed=true;continue;}
+      if(!opened||closed)return;
+      if(tag==="</node>"){if(!stack.length)return;stack.pop();continue;}
+      if(!/^<node\s/.test(tag)||stack.length>128||at>=rows.length)return;
+      const values=new Map<string,string>();let offset=5;const attr=/\s+([\w-]+)="([^"<]*)"/y;
+      while(offset<tag.length) {
+        attr.lastIndex=offset;const match=attr.exec(tag);if(!match)break;
+        if(values.has(match[1])||!keys.includes(match[1]))return;values.set(match[1],decode(match[2]));offset=attr.lastIndex;
+      }
+      if(!/^\s*\/?>$/.test(tag.slice(offset)))return;
+      const row=rows[at++];
+      if(Object.keys(row).length!==values.size||[...values].some(([key,value])=>row[key]!==value))return;
+      if(row.package!==appId||!["password","focused","clickable","enabled"].every(key=>/^(?:true|false)$/.test(row[key]))||typeof row.class!=="string"||typeof row.bounds!=="string")return;
+      const parent=stack.length?stack[stack.length-1]:null;
+      if(parent===null){if(root)return;root=row;}
+      const parentMeta=parent===null?undefined:metadata.get(parent);if(parent!==null&&!parentMeta)return;
+      if(parentMeta?.password==="true"&&row.password!=="true")return;
+      const names=["text","content-desc","resource-id","hint"];
+      if(row.password==="true"?!names.every(key=>!values.has(key)):!names.every(key=>values.has(key)))return;
+      metadata.set(row,Object.freeze({parent,package:row.package,class:row.class,password:row.password,enabled:row.enabled,bounds:row.bounds}));
+      if(!tag.endsWith("/>"))stack.push(row);
+    }
+    if(opened&&closed&&root&&stack.length===0&&at===rows.length)captures.set(rows,Object.freeze({members:Object.freeze([...rows]),root,metadata}));
+  } catch { /* Unknown structure grants no gesture authority; keep legacy attrs. */ }
+}
+function capture(tree:UiNode[]):Capture|null {
+  const value=captures.get(tree);if(!value||tree.length!==value.members.length)return null;
+  for(let i=0;i<tree.length;i++) {
+    const row=tree[i],meta=value.metadata.get(row);
+    if(row!==value.members[i]||!meta||row.package!==meta.package||row.class!==meta.class||row.password!==meta.password||row.enabled!==meta.enabled||row.bounds!==meta.bounds)return null;
+  }
+  return value;
+}
+function rectangle(value:string):Rect|null {
+  const match=/^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/.exec(value);if(!match)return null;
+  const [left,top,right,bottom]=match.slice(1).map(Number);
+  return [left,top,right,bottom].every(n=>Number.isSafeInteger(n)&&n>=0)&&right>left&&bottom>top?Object.freeze({left,top,right,bottom}):null;
+}
+const contains=(outer:Rect,inner:Rect)=>outer.left<=inner.left&&outer.top<=inner.top&&outer.right>=inner.right&&outer.bottom>=inner.bottom;
+/** Geometry only. Full immutable membership prevents omission of a sibling WebView. */
+export function navigationSwipe(tree:UiNode[],direction:Direction):string[]|null {
+  const value=capture(tree);if(!value||value.members.some(row=>value.metadata.get(row)!.password==="true"))return null;
+  const root=value.metadata.get(value.root)!;if(root.parent!==null||root.package!==appId)return null;
+  const bounds=rectangle(root.bounds);if(!bounds)return null;
+  const views=value.members.filter(row=>value.metadata.get(row)!.class==="android.webkit.WebView");if(!views.length)return null;
+  const ancestor=(outer:UiNode,inner:UiNode)=>{
+    let current:UiNode|null=inner;
+    for(let depth=0;current!==null&&depth<=129;depth++) {
+      if(current===outer)return true;
+      const meta=value.metadata.get(current);if(!meta)return false;current=meta.parent;
+    }
+    return false;
+  };
+  let region=bounds;
+  for(let i=0;i<views.length;i++) {
+    const meta=value.metadata.get(views[i])!,rect=rectangle(meta.bounds);
+    if(meta.package!==appId||meta.password==="true"||meta.enabled!=="true"||!rect||!contains(bounds,rect))return null;
+    for(let j=0;j<i;j++) {
+      const other=value.metadata.get(views[j])!,otherRect=rectangle(other.bounds);if(!otherRect)return null;
+      if(ancestor(views[j],views[i])){if(!contains(otherRect,rect))return null;}
+      else if(ancestor(views[i],views[j])){if(!contains(rect,otherRect))return null;}
+      else return null;
+    }
+    region={left:Math.max(region.left,rect.left),top:Math.max(region.top,rect.top),right:Math.min(region.right,rect.right),bottom:Math.min(region.bottom,rect.bottom)};
+  }
+  const x=region.left+Math.floor((region.right-region.left)/2),low=region.top+Math.floor((region.bottom-region.top)/4),high=region.bottom-Math.floor((region.bottom-region.top)/4);
+  if(!(region.left<x&&x<region.right&&region.top<low&&low<high&&high<region.bottom))return null;
+  return ["shell","input","swipe",String(x),String(direction==="forward"?high:low),String(x),String(direction==="forward"?low:high),"300"];
+}
+const revealText=new Map<string,Direction>([
+  ["Recent drafts","forward"],["0 items","forward"],["No remote server is configured.","reverse"],
+  ["No remote server configured","forward"],["Reset app data","forward"],
+  ["Connect once and download current reference data before creating an offline draft.","reverse"],
+]);
+function exactDisplay(tree:UiNode[],label:string) {
+  return tree.filter(row=>row.package===appId&&row.password!=="true"&&["android.widget.TextView","android.widget.Button","android.view.View"].includes(row.class)&&(row.text===label||row["content-desc"]===label));
+}
+function knownLocked(tree:UiNode[]) {
+  return tree.some(row=>row.package===appId&&row.password!=="true"&&row.class!=="android.widget.EditText"&&(row.text==="Welcome back"||row["content-desc"]==="Welcome back"));
+}
+function visibleText(tree:UiNode[],label:string,original:()=>boolean) {
+  // Unknown legacy provenance can observe, but cannot supply a gesture viewport.
+  if(!capture(tree))return {ready:original(),absent:false};
+  assert(!knownLocked(tree),"ANDROID_TEXT_TARGET_INELIGIBLE");
+  if(label==="0 items") {
+    const count=androidQueueCount(tree);assert(count!=="NONZERO"&&count!=="AMBIGUOUS","ANDROID_EMPTY_QUEUE_NOT_ZERO");
+    const headings=exactDisplay(tree,"Recent drafts");assert(headings.length<=1,"ANDROID_TEXT_NOT_UNIQUE");
+    if(headings.length===1)assert(rectangle(headings[0].bounds),"ANDROID_CONTROL_BOUNDS_INVALID");
+  }
+  const rows=exactDisplay(tree,label);assert(rows.length<=1,"ANDROID_TEXT_NOT_UNIQUE");
+  if(rows.length===1){assert(rectangle(rows[0].bounds),"ANDROID_CONTROL_BOUNDS_INVALID");return {ready:original(),absent:false};}
+  assert(!tree.some(row=>row.package===appId&&(row.text===label||row["content-desc"]===label))&&!original(),"ANDROID_TEXT_TARGET_INELIGIBLE");return {ready:false,absent:true};
+}
+function absentNamedFieldCanMove(tree:UiNode[]) {
+  const groups=(["DRAFT_PURPOSE","DRAFT_AMOUNT","RESET_CONFIRMATION"] as const).map(kind=>androidInputFields(tree,kind));
+  if(groups.some(rows=>rows.length>1))return false;
+  const rows=tree.filter(row=>row.package===appId&&row.class==="android.widget.EditText"&&row.password!=="true");
+  return rows.every(row=>groups.filter(group=>group.includes(row)).length===1);
 }
 export function center(node: UiNode) {
   const b = node.bounds?.match(/^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/);
@@ -26,7 +151,7 @@ export function center(node: UiNode) {
   return [Math.floor((x + right) / 2), Math.floor((y + bottom) / 2)].map(String);
 }
 export function control(tree: UiNode[], label: string) {
-  const matches = tree.filter(n => n.package === appId && (n.text === label || n["content-desc"] === label));
+  const matches = tree.filter(n => n.package === appId && n.class!=="android.widget.EditText" && n.password!=="true" && (n.text === label || n["content-desc"] === label));
   const actionable = matches.filter(n => n.clickable === "true");
   assert.equal(actionable.length, 1, "ANDROID_CONTROL_NOT_UNIQUE");
   assert.equal(actionable[0].enabled, "true", "ANDROID_CONTROL_DISABLED");
@@ -35,6 +160,7 @@ export function control(tree: UiNode[], label: string) {
 /** Actual ADB accessibility/input adapter. No WebView injection or invoke mock. */
 export class Android {
   private milestone:string|null=null;
+  private queueDiscovery:QueueDiscovery|null=null;
   private cached: {value:ReturnType<typeof androidState>; at:number}|null=null;
   private acquisitionFailures=0;
   private acquisitionCause:string|null=null;
@@ -51,7 +177,7 @@ export class Android {
   private unsettled=false;
   private preservedScenarioFailure:Failure|null=null;
   private settingsRestore:{status:"NOT_EXECUTED"|"VERIFIED"|"UNRECONCILED";failure:Failure|null}={status:"NOT_EXECUTED",failure:null};
-  beginScenario() {this.scenarioStarted=Date.now();this.milestone=null;this.acquisitionFailures=0;this.acquisitionCause=null;this.lastAcquisition=null;this.successfulTrees=0;this.negativePredicateObservations=0;this.waitObservation=null;this.preservedScenarioFailure=null;}
+  beginScenario() {this.queueDiscovery=null;this.scenarioStarted=Date.now();this.milestone=null;this.acquisitionFailures=0;this.acquisitionCause=null;this.lastAcquisition=null;this.successfulTrees=0;this.negativePredicateObservations=0;this.waitObservation=null;this.preservedScenarioFailure=null;}
   failure(error:unknown):Failure {
     if(this.preservedScenarioFailure)return this.preservedScenarioFailure;
     if(error instanceof AndroidFailure)return error.diagnostic;
@@ -83,7 +209,7 @@ export class Android {
   run(args: string[], helperStage?:HelperStage, rejectStderr=false) {
     let stderrBytes=0;
     const stage = helperStage ?? (args[0] === "install" ? "android-install" : args[0] === "uninstall" ? "android-uninstall" : "android-ui-command");
-    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: 30_000 }, this.workspace, undefined, r=>{stderrBytes=r.stderr.length;this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).then(stdout=>{assert(!rejectStderr || stderrBytes===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");return stdout;}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
+    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: 30_000 }, this.workspace, undefined, r=>{stderrBytes=r.stderr.length;this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).then(stdout=>{assert(!rejectStderr || stderrBytes===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");if(args[0]==="shell"&&((args[1]==="input"&&["tap","text","keyevent"].includes(args[2]))||(args[1]==="am"&&["start","force-stop"].includes(args[2])&&args.some(value=>value===appId||value.startsWith(appId+"/")))))this.queueDiscovery=null;return stdout;}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
   }
   async tree() {
     return this.step("UI_TREE",async()=>{
@@ -101,45 +227,95 @@ export class Android {
       this.cached={value:androidState(tree),at:Date.now()};this.successfulTrees=Math.min(1000,this.successfulTrees+1);return tree;
     });
   }
-  async wait(check: (tree: UiNode[]) => boolean,predicate="GENERIC_WAIT") {
+  async wait(check:(tree:UiNode[])=>boolean,predicate="GENERIC_WAIT") {return this.waitFor(check,predicate);}
+  private async waitFor(check:(tree:UiNode[])=>boolean,predicate:string,reveal?:string,shared?:TextBudget) {
     const observed:WaitObservation={predicate,completed:false,successfulTrees:0,negativeObservations:0,acquisitionFailures:0,lastAcquisition:null};this.waitObservation=observed;
-    const deadline = Date.now() + 60_000;
-    while (Date.now() < deadline) {
-      try { const tree = await this.tree();observed.successfulTrees=Math.min(1000,observed.successfulTrees+1);if (check(tree)) {observed.completed=true;return tree;}this.negativePredicateObservations=Math.min(1000,this.negativePredicateObservations+1);observed.negativeObservations=Math.min(1000,observed.negativeObservations+1); }
-      catch(error) {if(this.fatal(error))throw error;this.acquisitionFailures=Math.min(1000,this.acquisitionFailures+1);const diagnostic=this.failure(error);this.acquisitionCause=diagnostic.cause;this.lastAcquisition={predicate:diagnostic.predicate,cause:diagnostic.cause,kind:diagnostic.kind,child:diagnostic.child};observed.acquisitionFailures=Math.min(1000,observed.acquisitionFailures+1);observed.lastAcquisition=this.lastAcquisition;}
-      await new Promise(r => setTimeout(r, 500));
+    const budget=shared??textBudget(),deadline=budget.deadline;
+    while(Date.now()<deadline) {
+      let tree:UiNode[];
+      // Only acquisition belongs in this catch. A contradictory predicate or
+      // failed gesture must never become a recoverable capture/absence result.
+      try {tree=await this.tree();observed.successfulTrees=Math.min(1000,observed.successfulTrees+1);}
+      catch(error) {
+        if(this.fatal(error))throw error;budget.movement=false;
+        this.acquisitionFailures=Math.min(1000,this.acquisitionFailures+1);const diagnostic=this.failure(error);this.acquisitionCause=diagnostic.cause;this.lastAcquisition={predicate:diagnostic.predicate,cause:diagnostic.cause,kind:diagnostic.kind,child:diagnostic.child};observed.acquisitionFailures=Math.min(1000,observed.acquisitionFailures+1);observed.lastAcquisition=this.lastAcquisition;
+        if(reveal&&Date.now()>=deadline)break;await new Promise(r=>setTimeout(r,500));continue;
+      }
+      if(reveal&&Date.now()>=deadline)break;
+      const decision=reveal?visibleText(tree,reveal,()=>check(tree)):{ready:check(tree),absent:false};
+      if(decision.ready){if(reveal&&Date.now()>=deadline)break;observed.completed=true;return tree;}
+      this.negativePredicateObservations=Math.min(1000,this.negativePredicateObservations+1);observed.negativeObservations=Math.min(1000,observed.negativeObservations+1);
+      const direction=reveal===undefined?undefined:revealText.get(reveal);
+      if(direction&&decision.absent&&budget.movement&&!this.unsettled&&!this.hintCaptureFailed&&budget.swipes<3&&Date.now()<deadline) {
+        const args=navigationSwipe(tree,direction);
+        if(args){if(Date.now()>=deadline)break;budget.swipes++;await this.step(`${predicate}_REVEAL`,()=>this.run(args));continue;}
+      }
+      if(reveal&&Date.now()>=deadline)break;await new Promise(r=>setTimeout(r,500));
     }
-    if(observed.successfulTrees===0 && observed.acquisitionFailures>0)throw Error("ANDROID_UI_ACQUISITION_EXHAUSTED");
+    if(observed.successfulTrees===0&&observed.acquisitionFailures>0)throw Error("ANDROID_UI_ACQUISITION_EXHAUSTED");
     throw Error("ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");
   }
   has(tree: UiNode[], text: string) { return text === "0 items" ? androidQueueCount(tree) === "ZERO" : tree.some(n => n.package === appId && (n.text?.includes(text) || n["content-desc"]?.includes(text))); }
-  async text(text: string) {const predicate=`STATE_${stateKey(text)}_WAIT`;return this.step(predicate,()=>this.wait(t => this.has(t, text),predicate));}
-  async tap(label: string) {
-    const key=controlKey(label);
-    let tree=await this.step(`CONTROL_${key}_ACQUIRE`,()=>this.tree());
-    for(let i=0;i<4;i++) {
-      try {const n=await this.step(`CONTROL_${key}_RESOLVE`,()=>control(tree,label));const bounds=await this.step(`CONTROL_${key}_BOUNDS`,()=>center(n));await this.step(`CONTROL_${key}_ACTIVATE`,()=>this.run(["shell","input","tap",...bounds]));return;} catch(error) {
-        if(this.fatal(error)||i===3)throw error;
-        // Scroll within this foreground app using the observed root bounds.
-        tree=await this.step(`CONTROL_${key}_SCROLL_RECOVERY`,async()=>{const root=tree.find(n=>n.package===appId && n.class==="android.webkit.WebView"); assert(root,"ANDROID_APP_WEBVIEW_MISSING");
-        const [x,y]=center(root).map(Number);const direction=i===2?-1:1; await this.run(["shell","input","swipe",String(x),String(Math.max(1,y+100*direction)),String(x),String(Math.max(1,y-150*direction)),"300"]);return this.tree();});
+  async text(text:string) {
+    const predicate=`STATE_${stateKey(text)}_WAIT`;
+    return this.step(predicate,async()=>{
+      let queue:QueueDiscovery|null=null;
+      if(text==="Recent drafts"||text==="0 items") {
+        queue=this.queueDiscovery;
+        if(queue)assert(queue.phase==="heading-ready","ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");
+        else {queue={budget:textBudget(),phase:text==="Recent drafts"?"heading-pending":"counter-pending"};this.queueDiscovery=queue;}
+        queue.phase=text==="Recent drafts"?"heading-pending":"counter-pending";
       }
+      try {
+        // Adjacent heading/counter discoveries share this one-use budget, not a tree.
+        const tree=await this.waitFor(t=>this.has(t,text),predicate,revealText.has(text)?text:undefined,queue?.budget);
+        if(queue){assert(this.queueDiscovery===queue,"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");queue.phase=text==="Recent drafts"?"heading-ready":"complete";}
+        return tree;
+      }catch(error){if(queue&&this.queueDiscovery===queue)queue.phase="failed";throw error;}
+    });
+  }
+  async tap(label:string) {
+    const key=controlKey(label);let tree=await this.step(`CONTROL_${key}_ACQUIRE`,()=>this.tree());
+    for(let i=0;i<4;i++) {
+      const present=tree.some(n=>n.package===appId&&(n.text===label||n["content-desc"]===label));
+      if(!present) {
+        let absent:unknown=Error("ANDROID_CONTROL_NOT_UNIQUE");
+        try {await this.step(`CONTROL_${key}_RESOLVE`,()=>control(tree,label));}catch(error){absent=error;}
+        const args=key!=="UNKNOWN_CONTROL"&&key!=="UNLOCK"&&!knownLocked(tree)&&!this.unsettled&&!this.hintCaptureFailed&&i<3?navigationSwipe(tree,i===2?"reverse":"forward"):null;
+        if(!args)throw absent;
+        tree=await this.step(`CONTROL_${key}_SCROLL_RECOVERY`,async()=>{await this.run(args);return this.tree();});
+        continue;
+      }
+      // Present-but-ambiguous/disabled/ineligible and activation failures are
+      // strict errors, not permission to hide a target with another gesture.
+      const n=await this.step(`CONTROL_${key}_RESOLVE`,()=>control(tree,label));
+      const bounds=await this.step(`CONTROL_${key}_BOUNDS`,()=>center(n));
+      await this.step(`CONTROL_${key}_ACTIVATE`,()=>this.run(["shell","input","tap",...bounds]));this.queueDiscovery=null;return;
     }
   }
   async input(value: string, password = false, label: AndroidInputLabel = "Type ERASE LOCAL DRAFTS") {
     const key=password?"PIN":androidInputKey(label);
     await this.step(`${key}_INPUT_VALIDATE`,()=>assert(key!=="UNKNOWN_INPUT" && /^[\w %.-]{1,120}$/.test(value), "ANDROID_TEST_INPUT_INVALID"));
-    const tree = await this.step(`${key}_FIELD_ACQUIRE`,()=>this.tree());
-    const fields = androidInputFields(tree,key);
-    await this.step(`${key}_FIELD_UNIQUE`,()=>assert.equal(fields.length, 1, "ANDROID_INPUT_NOT_UNIQUE"));
+    let tree=await this.step(`${key}_FIELD_ACQUIRE`,()=>this.tree()),fields=androidInputFields(tree,key);
+    const preferred:Direction=key==="DRAFT_PURPOSE"?"reverse":"forward";
+    for(let i=0;fields.length===0&&!password&&key!=="UNKNOWN_INPUT"&&i<3;i++) {
+      if(this.unsettled||this.hintCaptureFailed||knownLocked(tree)||!absentNamedFieldCanMove(tree))break;
+      const direction=i===0?preferred:preferred==="forward"?"reverse":"forward",args=navigationSwipe(tree,direction);
+      if(!args)break;
+      await this.step(`${key}_FIELD_REVEAL`,()=>this.run(args));
+      tree=await this.step(`${key}_FIELD_ACQUIRE`,()=>this.tree());fields=androidInputFields(tree,key);
+    }
+    await this.step(`${key}_FIELD_UNIQUE`,()=>assert.equal(fields.length,1,"ANDROID_INPUT_NOT_UNIQUE"));
+    // Real helper records always have enabled; preserve minimal legacy fixtures.
+    if(!password&&(capture(tree)||fields[0].enabled!==undefined))await this.step(`${key}_FIELD_ENABLED`,()=>assert.equal(fields[0].enabled,"true","ANDROID_CONTROL_DISABLED"));
     const bounds=await this.step(`${key}_FIELD_BOUNDS`,()=>center(fields[0]));
-    await this.step(`${key}_FIELD_FOCUS`,()=>this.run(["shell", "input", "tap", ...bounds]));
+    await this.step(`${key}_FIELD_FOCUS`,()=>this.run(["shell", "input", "tap", ...bounds]));this.queueDiscovery=null;
     await this.step(`${key}_INPUT`,()=>this.run(["shell", "input", "text", value.replaceAll(" ", "%s")]));
     await this.step(`${key}_IME_DISMISS`,()=>this.run(["shell", "input", "keyevent", "KEYCODE_BACK"])); // dismiss actual IME
   }
   async launch() {
     const result = await this.run(["shell", "am", "start", "-W", "-n", `${appId}/.MainActivity`]);
-    assert(!/Error:|Exception/.test(result), "ANDROID_ACTIVITY_LAUNCH_REFUSED");
+    assert(!/Error:|Exception/.test(result), "ANDROID_ACTIVITY_LAUNCH_REFUSED");this.queueDiscovery=null;
   }
   async locked() {
     const t = await this.text("Welcome back");

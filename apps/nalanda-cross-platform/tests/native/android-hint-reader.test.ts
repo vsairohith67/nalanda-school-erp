@@ -5,7 +5,7 @@ import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { nodes } from "./android";
+import { control, navigationSwipe, nodes } from "./android";
 import { processRecorder } from "./execute";
 import { androidInputFields } from "./diagnostics";
 import type { ProducerProcessObservation, ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
@@ -674,4 +674,243 @@ describe("mandatory CLI and source-bound structured ownership transport",()=>{
     const binding=helperInputBinding({expectedDer:{file,max:16384}});expect(()=>binding.assertUnchanged()).not.toThrow();
     writeFileSync(file,Buffer.alloc(16385,1));expect(()=>binding.assertUnchanged()).toThrow("ANDROID_HINT_READER_FILE_REFUSED");
   });
+});
+
+
+// UNIT_OR_CONTRACT: synthetic Bundle -> canonical XML -> real nodes/geometry.
+// No gesture, SDK, Java, native process, DB or device is executed by these cases.
+const NAV_WEBVIEW = "android.webkit.WebView";
+const NAV_CANARY = "HARNESS_ONLY_NAV_PRIVATE_CANARY";
+type NavigationRows = ReturnType<typeof nodes>;
+const navView = (overrides: Record<string, string | undefined> = {}, children?: string) =>
+  node({ class: NAV_WEBVIEW, bounds: "[0,0][200,400]", ...overrides }, children);
+function navigationCapture(body = navView({}, node({
+  class: "android.widget.TextView", bounds: "[10,20][190,380]", text: "HARNESS_ONLY_NAV_CHILD",
+}))) {
+  return nodes(parseHintBundle(bundle(tree(body)), NONCE));
+}
+function expectNoNavigation(rows: NavigationRows) {
+  expect(navigationSwipe(rows, "forward")).toBeNull();
+  expect(navigationSwipe(rows, "reverse")).toBeNull();
+}
+
+describe("complete captured ancestry grants geometry only", () => {
+  it("roundtrips Unicode and entities while preserving every public attribute and hiding provenance", () => {
+    const rows = navigationCapture(navView({ text: NAV_CANARY }, node({
+      class: "android.widget.EditText", bounds: "[10,20][190,80]",
+      text: "नमस्ते &#128640; &apos;quoted&apos;", hint: "Amount (&#x20B9;)",
+    })));
+    const before = rows.map(row => ({ ...row }));
+    const arrayKeys = Reflect.ownKeys(rows), nodeKeys = rows.map(row => Reflect.ownKeys(row));
+    const amount = androidInputFields(rows, "DRAFT_AMOUNT");
+    expect(amount).toEqual([rows[1]]);
+    expect(rows[1]).toMatchObject({ text: "नमस्ते 🚀 'quoted'", hint: "Amount (₹)" });
+    const forward = navigationSwipe(rows, "forward"), reverse = navigationSwipe(rows, "reverse");
+    expect(forward).toEqual(["shell", "input", "swipe", "100", "300", "100", "100", "300"]);
+    expect(reverse).toEqual(["shell", "input", "swipe", "100", "100", "100", "300", "300"]);
+    expect(rows).toEqual(before);
+    expect(Reflect.ownKeys(rows)).toEqual(arrayKeys);
+    rows.forEach((row, index) => {
+      expect(Reflect.ownKeys(row)).toEqual(nodeKeys[index]);
+      expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+      expect(Object.isFrozen(row)).toBe(false);
+    });
+    expect(Object.isFrozen(rows)).toBe(false);
+    expect(androidInputFields(rows, "DRAFT_AMOUNT")).toEqual(amount);
+    for (const value of [NAV_CANARY, "नमस्ते", "Amount", "com.nalandaps.erp", NAV_WEBVIEW]) {
+      expect(JSON.stringify([forward, reverse])).not.toContain(value);
+    }
+  });
+
+  it("uses the common contained region of a nested chain across a non-WebView ancestor", () => {
+    const rows = navigationCapture(node({ bounds: "[0,0][400,800]" },
+      navView({ bounds: "[20,40][380,760]" },
+        node({ bounds: "[40,80][360,720]" },
+          navView({ bounds: "[60,120][340,680]" })))));
+    expect(navigationSwipe(rows, "forward")).toEqual(["shell", "input", "swipe", "200", "540", "200", "260", "300"]);
+    expect(navigationSwipe(rows, "reverse")).toEqual(["shell", "input", "swipe", "200", "260", "200", "540", "300"]);
+  });
+
+  it("keeps a single owned WebView distinct from its larger native wrapper", () => {
+    const rows = navigationCapture(node({ bounds: "[0,0][400,800]" }, navView({ bounds: "[20,40][380,760]" })));
+    expect(navigationSwipe(rows, "forward")).toEqual(["shell", "input", "swipe", "200", "580", "200", "220", "300"]);
+  });
+
+  it.each([
+    ["zero origin with the smallest distinct quarter points", "[0,0][2,4]", ["1", "3", "1", "1"]],
+    ["translated origin", "[10,20][210,420]", ["110", "320", "110", "120"]],
+  ] as const)("accepts %s without placing either endpoint on a boundary", (_name, bounds, points) => {
+    const rows = navigationCapture(navView({ bounds }));
+    const args = navigationSwipe(rows, "forward");
+    expect(args).toEqual(["shell", "input", "swipe", ...points, "300"]);
+    const [left, top, right, bottom] = bounds.match(/\d+/g)!.map(Number);
+    const [x, from, xAgain, to] = args!.slice(3, 7).map(Number);
+    expect(x).toBe(xAgain);
+    for (const at of [x, xAgain]) { expect(at).toBeGreaterThan(left!); expect(at).toBeLessThan(right!); }
+    for (const at of [from, to]) { expect(at).toBeGreaterThan(top!); expect(at).toBeLessThan(bottom!); }
+    expect(from).not.toBe(to);
+  });
+
+  it("never promotes an ancestor label or hint to a control or input field", () => {
+    const rows = navigationCapture(navView({
+      text: "Unlock app", hint: "Amount (&#x20B9;)", clickable: "false",
+    }, node({ class: "android.widget.Button", text: "", clickable: "true", bounds: "[20,30][180,80]" })
+      + node({ class: "android.widget.EditText", text: "", hint: "", bounds: "[20,90][180,140]" })));
+    const before = rows.map(row => ({ ...row }));
+    expect(navigationSwipe(rows, "forward")).not.toBeNull();
+    expect(() => control(rows, "Unlock app")).toThrow("ANDROID_CONTROL_NOT_UNIQUE");
+    expect(androidInputFields(rows, "DRAFT_AMOUNT")).toEqual([]);
+    expect(rows[1]!.text).toBe("");
+    expect(rows[2]!.hint).toBe("");
+    expect(rows).toEqual(before);
+  });
+
+  const membershipCases: Array<[string, (rows: NavigationRows) => NavigationRows]> = [
+    ["manual objects", rows => rows.map(row => ({ ...row }))],
+    ["cloned array", rows => [...rows]],
+    ["filtered array", rows => rows.filter((_row, index) => index === 0)],
+    ["in-place shortened array", rows => { rows.pop(); return rows; }],
+    ["in-place reordered array", rows => rows.reverse()],
+    ["one cloned member", rows => { rows[1] = { ...rows[1]! }; return rows; }],
+    ["mixed capture member", rows => { rows[1] = navigationCapture()[1]!; return rows; }],
+    ["extra duplicate member", rows => { rows.push(rows[0]!); return rows; }],
+  ];
+  it.each(membershipCases)("refuses %s without guessing a viewport", (_name, mutate) => {
+    const rows = navigationCapture();
+    expect(navigationSwipe(rows, "forward")).not.toBeNull();
+    expectNoNavigation(mutate(rows));
+  });
+
+  it("does not let in-place omission hide an embedded sibling WebView", () => {
+    const rows = navigationCapture(navView({}, navView({ bounds: "[0,0][90,400]" })
+      + navView({ bounds: "[110,0][200,400]" })));
+    expect(rows).toHaveLength(3);
+    expectNoNavigation(rows);
+    rows.splice(2, 1);
+    expect(rows).toHaveLength(2);
+    expectNoNavigation(rows);
+  });
+
+  it("does not let a class edit remove a sibling from the private candidate inventory", () => {
+    const rows = navigationCapture(navView({}, navView({ bounds: "[0,0][90,400]" })
+      + navView({ bounds: "[110,0][200,400]" })));
+    expectNoNavigation(rows);
+    rows[2]!.class = "android.view.View";
+    expectNoNavigation(rows);
+  });
+
+  const changedMetadata: Array<[string, string]> = [
+    ["package", "fixture.foreign.app"], ["class", "android.view.View"],
+    ["password", "true"], ["enabled", "false"], ["bounds", "[1,1][199,399]"],
+  ];
+  it.each(changedMetadata)("refuses mutation of captured %s on both viewport and nonviewport members", (key, value) => {
+    for (const index of [0, 1]) {
+      const rows = navigationCapture();
+      expect(navigationSwipe(rows, "forward")).not.toBeNull();
+      rows[index]![key] = value;
+      expectNoNavigation(rows);
+    }
+  });
+
+  const ambiguousTrees: Array<[string, () => string]> = [
+    ["sibling WebViews", () => node({ bounds: "[0,0][400,800]" },
+      navView({ bounds: "[0,0][200,400]" }) + navView({ bounds: "[200,0][400,400]" }))],
+    ["embedded sibling WebViews", () => navView({}, navView({ bounds: "[0,0][90,400]" })
+      + navView({ bounds: "[110,0][200,400]" }))],
+    ["disjoint nested bounds", () => node({ bounds: "[0,0][400,800]" },
+      navView({ bounds: "[10,10][190,390]" }, navView({ bounds: "[210,10][390,390]" })))],
+    ["nested bounds cross an ancestor edge", () => navView({}, navView({ bounds: "[10,10][210,390]" }))],
+    ["WebView escapes native root", () => node({ bounds: "[0,0][100,100]" },
+      navView({ bounds: "[0,0][200,400]" }))],
+    ["disabled viewport", () => navView({ enabled: "false" })],
+    ["disabled inner WebView", () => navView({}, navView({ enabled: "false", bounds: "[10,10][190,390]" }))],
+    ["no WebView", () => node({ bounds: "[0,0][200,400]" }, node())],
+    ["lookalike class", () => navView({ class: "android.webkit.WebViewExtra" })],
+  ];
+  it.each(ambiguousTrees)("refuses %s from a genuine complete canonical capture", (_name, make) => {
+    expectNoNavigation(navigationCapture(make()));
+  });
+
+  it.each([
+    "[0,0][0,400]", "[20,0][10,400]", "[0,10][200,10]", "[0,20][200,10]",
+    "[0,0][1,400]", "[0,0][200,1]", "[0,0][200,2]", "[0,0][200,3]",
+    "[0,0][9007199254740992,400]", "[0,0][200,9007199254740992]",
+  ])("refuses invalid or noninterior geometry %s after real canonicalization", bounds => {
+    expectNoNavigation(navigationCapture(navView({ bounds })));
+  });
+
+  it.each([
+    ["password viewport", () => node({
+      class: NAV_WEBVIEW, bounds: "[0,0][200,400]", password: "true",
+      text: undefined, "content-desc": undefined, "resource-id": undefined, hint: undefined,
+    })],
+    ["password descendant", () => navView({}, secretNode())],
+    ["password nonviewport ancestor", () => secretNode(node({
+      class: NAV_WEBVIEW, bounds: "[10,10][90,90]", password: "true",
+      text: undefined, "content-desc": undefined, "resource-id": undefined, hint: undefined,
+    }))],
+  ] as const)("never grants a gesture across %s", (_name, make) => {
+    const rows = navigationCapture(make());
+    expect(rows.some(row => row.password === "true")).toBe(true);
+    expectNoNavigation(rows);
+    for (const row of rows.filter(row => row.password === "true")) {
+      for (const key of ["text", "content-desc", "resource-id", "hint"]) expect(Object.hasOwn(row, key)).toBe(false);
+    }
+  });
+
+  const untrustedStructures: Array<[string, () => string]> = [
+    ["missing close", () => tree(navView({}, node())).replace("</node>", "")],
+    ["stray close", () => tree(navView() + "</node>")],
+    ["multiple hierarchy roots", () => tree(navView() + navView())],
+    ["foreign ancestor", () => tree(node({ package: "fixture.foreign.app", bounds: "[0,0][200,400]" }, navView()))],
+    ["foreign descendant", () => tree(navView({}, node({ package: "fixture.foreign.app" })))],
+    ["unknown element", () => tree("<unknown>" + navView() + "</unknown>")],
+    ["duplicate attribute", () => tree(navView()).replace("enabled='true'", "enabled='true' enabled='true'")],
+    ["missing required metadata", () => tree(navView({ password: undefined }))],
+    ["unowned attribute", () => tree(navView({ "fixture-unknown": "HARNESS_ONLY_NAV_UNKNOWN" }))],
+    ["trailing nonmarkup", () => tree(navView()) + "HARNESS_ONLY_NAV_TRAILING"],
+  ];
+  it.each(untrustedStructures)("does not grant geometry to legacy attrs from %s", (_name, make) => {
+    const raw = make();
+    expect(() => parseHintBundle(bundle(raw), NONCE)).toThrow(CAPTURE_REFUSED);
+    // Deliberately bypass the failed transport only to exercise the legacy node API.
+    // These are synthetic double-quoted fixtures, never an acquired device tree.
+    const legacy = nodes(raw.replaceAll("'", "\""));
+    expect(legacy.length).toBeGreaterThan(0);
+    expectNoNavigation(legacy);
+  });
+
+  it("does not rebaseline a mutated capture through a later valid capture", () => {
+    const first = navigationCapture();
+    first[1]!.bounds = "[1,1][199,399]";
+    const later = navigationCapture();
+    expectNoNavigation(first);
+    expect(navigationSwipe(later, "forward")).not.toBeNull();
+    expectNoNavigation(first);
+  });
+});
+
+
+// Legacy flat parsing remains usable past navigation's resource bounds.
+it("refuses navigation authority for a balanced legacy capture with over 1000 nodes", () => {
+  const xml = tree(navView({}, Array.from({ length: 1000 }, () =>
+    node({ bounds: "[0,0][200,400]" })).join(""))).replaceAll("'", "\"");
+  expect(xml.length).toBeLessThan(2_000_000);
+  const rows = nodes(xml);
+  expect(rows).toHaveLength(1001);
+  expect(rows[0]).toMatchObject({ package: baseAttributes.package, class: NAV_WEBVIEW, bounds: "[0,0][200,400]" });
+  expect(rows[1000]).toMatchObject({ package: baseAttributes.package, class: baseAttributes.class, bounds: "[0,0][200,400]" });
+  expectNoNavigation(rows);
+});
+
+it("refuses navigation authority for a balanced legacy capture beyond 129 levels", () => {
+  let body = navView();
+  for (let level = 0; level < 130; level++) body = node({ bounds: "[0,0][200,400]" }, body);
+  const xml = tree(body).replaceAll("'", "\"");
+  expect(xml.length).toBeLessThan(2_000_000);
+  const rows = nodes(xml);
+  expect(rows).toHaveLength(131);
+  expect(rows[0]).toMatchObject({ package: baseAttributes.package, class: baseAttributes.class, bounds: "[0,0][200,400]" });
+  expect(rows[130]).toMatchObject({ package: baseAttributes.package, class: NAV_WEBVIEW, bounds: "[0,0][200,400]" });
+  expectNoNavigation(rows);
 });
