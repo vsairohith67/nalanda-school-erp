@@ -9,6 +9,7 @@ export const reviewedV1IntegrationPublicSources = Object.freeze([
   "apps/nalanda-cross-platform/tests/native/android-hint-reader.test.ts",
   "apps/nalanda-cross-platform/tests/native/android-hint-reader/AndroidManifest.xml",
   "apps/nalanda-cross-platform/tests/native/android-hint-reader/SnapshotInstrumentation.java",
+  "apps/nalanda-cross-platform/tests/native/android-hint-reader/OwnedHelperApkVerifier.java",
 
   // Independently reviewed overnight product and exact hosted-window sources.
   // Exact paths only; every existing content and private-artifact check applies.

@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { nodes } from "./android";
 import { processRecorder } from "./execute";
 import { androidInputFields } from "./diagnostics";
-import { AndroidHintReader, hintReaderComponent, hintReaderPackage, ownedHelperCertificate, parseHintBundle, validateHelperManifest, type HelperStage } from "./android-hint-reader";
+import type { ProducerProcessObservation, ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
+import { AndroidHintReader, helperInputBinding, verifyOwnedHelperApk, hintReaderComponent, hintReaderPackage, ownedHelperCertificate, parseHintBundle, validateHelperManifest, type HelperStage } from "./android-hint-reader";
 
 const NONCE = "a1".repeat(16);
 const CAPTURE_REFUSED = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
@@ -492,7 +493,7 @@ describe("fresh helper owned certificate identity", () => {
 });
 
 
-it.each(["android-helper-export-cert","android-helper-verify"])("omits %s raw streams independently of repository visibility", stage => {
+it.each(["android-helper-export-cert","android-helper-verify","android-helper-api-javac","android-helper-api-verify"])("omits %s raw streams independently of repository visibility", stage => {
   const root=realpathSync(mkdtempSync(path.join(tmpdir(),"helper-certificate-recorder-")));
   try {
     const recorder=processRecorder(root);
@@ -503,4 +504,174 @@ it.each(["android-helper-export-cert","android-helper-verify"])("omits %s raw st
     expect(recorder.failure()).toBeNull();expect(recorder.retained(stage)).toBe(true);
     for(const value of ["fixture-private-certificate-value","fixture-private-path","fixture-private-environment"])expect(JSON.stringify(metadata)).not.toContain(value);
   } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+
+// UNIT_OR_CONTRACT: process observations are fixtures. No Java/SDK/crypto is executed.
+const API_PASS="NPS_HELPER_APK_VERIFY_V1 PASS\n";
+const apiFail=(reason:string)=>`NPS_HELPER_APK_VERIFY_V1 FAIL ${reason}\n`;
+const API_PROTOCOL_REFUSED="ANDROID_HINT_READER_API_PROTOCOL_REFUSED";
+function apiOutcome(change:Partial<ProducerProcessObservation>={}):ProducerProcessObservation {
+  return {stage:"android-helper-api-verify",stdout:Buffer.from(API_PASS),stderr:Buffer.alloc(0),exit:0,signal:null,timedOut:false,cancelled:false,startupFailed:false,outputLimit:false,terminationFailed:false,closed:true,durationMs:1,...change};
+}
+function observedApi(outcome:ProducerProcessObservation,rejection?:Error,returned=outcome.stdout.toString("utf8")) {
+  return vi.fn(async (observe:ProducerProcessObserver)=>{
+    await observe(outcome);
+    if(rejection)throw rejection;
+    return returned;
+  });
+}
+
+describe("mandatory CLI and source-bound structured ownership transport",()=>{
+  it("consumes a real observed PASS only after CLI and before any owned installation",async()=>{
+    const f=mockedReader(),events:string[]=[];
+    const cli=vi.fn(async()=>{events.push("cli");return "human CLI text grants no identity";});
+    const api=observedApi(apiOutcome());
+    const observe=vi.fn(()=>{events.push("observe");});
+    await verifyOwnedHelperApk(cli,api,()=>{events.push("bound");},observe);
+    expect(cli).toHaveBeenCalledTimes(1);expect(api).toHaveBeenCalledTimes(1);expect(observe).toHaveBeenCalledTimes(1);
+    expect(events.indexOf("cli")).toBeLessThan(events.indexOf("observe"));
+    expect(f.calls).toEqual([]);await f.reader.install();expect(f.reader.state.hashVerified).toBe(true);
+  });
+  it("preserves CLI rejection and never invokes API or installation",async()=>{
+    const f=mockedReader(),primary=Error("QA_PROCESS_FAILED_OR_CANCELLED"),api=observedApi(apiOutcome());
+    const operation=verifyOwnedHelperApk(async()=>{throw primary;},api,()=>{}).then(()=>f.reader.install());
+    await expect(operation).rejects.toBe(primary);expect(api).not.toHaveBeenCalled();expect(f.calls).toEqual([]);
+  });
+  it.each(["INPUT","EXPECTED_DER","VERIFY","ERRORS","WARNINGS","SIGNER_SET","IDENTITY","LINEAGE","IGNORED_V1","STAMP","API_UNAVAILABLE","API_EXCEPTION"])("translates only consumed natural exit1 FAIL %s into a fixed refusal",async reason=>{
+    const f=mockedReader(),observer=vi.fn();
+    const api=observedApi(apiOutcome({stdout:Buffer.from(apiFail(reason)),exit:1}),Error("QA_PROCESS_FAILED_OR_CANCELLED"));
+    const operation=verifyOwnedHelperApk(async()=>"",api,()=>{},observer).then(()=>f.reader.install());
+    await expect(operation).rejects.toThrow(`ANDROID_HINT_READER_API_${reason}_REFUSED`);
+    expect(observer).toHaveBeenCalledTimes(1);expect(f.calls).toEqual([]);
+  });
+  it("refuses a FAIL frame with a successful process exit",async()=>{
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({stdout:Buffer.from(apiFail("WARNINGS"))})),()=>{})).rejects.toThrow(API_PROTOCOL_REFUSED);
+  });
+  it("never converts a PASS frame on exit1 into ownership",async()=>{
+    const primary=Error("QA_PROCESS_FAILED_OR_CANCELLED");
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({exit:1}),primary),()=>{})).rejects.toBe(primary);
+  });
+  const malformed:[string,Buffer][]=[
+    ["empty",Buffer.alloc(0)],["missing newline",Buffer.from(API_PASS.slice(0,-1))],
+    ["CRLF",Buffer.from(API_PASS.replace("\n","\r\n"))],["leading whitespace",Buffer.from(" "+API_PASS)],
+    ["trailing blank line",Buffer.from(API_PASS+"\n")],["duplicated PASS",Buffer.from(API_PASS+API_PASS)],
+    ["unknown FAIL",Buffer.from(apiFail("HARNESS_ONLY_PRIVATE_CANARY"))],
+    ["unknown protocol",Buffer.from(API_PASS.replace("_V1","_V2"))],
+    ["human warning",Buffer.from("WARNING: HARNESS_ONLY_PRIVATE_CANARY\n"+API_PASS)],
+    ["certificate payload",Buffer.from("-----BEGIN CERTIFICATE-----\nHARNESS_ONLY_PRIVATE_CANARY\n")],
+    ["DN payload",Buffer.from("Signer #1 certificate DN: HARNESS_ONLY_PRIVATE_CANARY\n")],
+    ["NUL",Buffer.from(API_PASS+"\0")],["non-ASCII",Buffer.concat([Buffer.from(API_PASS),Buffer.from([0xff])])],
+    ["over128",Buffer.from(API_PASS+"x".repeat(129))],
+  ];
+  const masked=Buffer.from(API_PASS);masked[0]|=128;malformed.push(["ASCII masking spoof",masked]);
+  it.each(malformed)("rejects %s observed bytes even when the runner returns a separate forged PASS",async(_name,stdout)=>{
+    const f=mockedReader();
+    const operation=verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({stdout}),undefined,API_PASS),()=>{}).then(()=>f.reader.install());
+    const error=await operation.then(()=>undefined,error=>error as Error);
+    expect(error?.message).toBe(API_PROTOCOL_REFUSED);expect(f.calls).toEqual([]);
+    expect(String(error)).not.toContain("HARNESS_ONLY_PRIVATE_CANARY");expect(JSON.stringify(error)).not.toContain("HARNESS_ONLY_PRIVATE_CANARY");
+  });
+  it.each(malformed)("never exposes %s failed bytes through detailed public refusal",async(_name,stdout)=>{
+    const primary=Error("QA_PROCESS_FAILED_OR_CANCELLED");
+    const error=await verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({stdout,exit:1}),primary),()=>{}).then(()=>undefined,error=>error);
+    expect(error).toBe(primary);expect(String(error)).not.toContain("HARNESS_ONLY_PRIVATE_CANARY");
+  });
+  it("rejects a valid observed PASS when returned stdout disagrees",async()=>{
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome(),undefined,API_PASS+"HARNESS_ONLY_PRIVATE_CANARY"),()=>{})).rejects.toThrow(API_PROTOCOL_REFUSED);
+  });
+  it("rejects stdout PASS and private stderr without exposing that stderr",async()=>{
+    const error=await verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({stderr:Buffer.from("HARNESS_ONLY_PRIVATE_CANARY")})),()=>{}).then(()=>undefined,error=>error as Error);
+    expect(error?.message).toBe(API_PROTOCOL_REFUSED);expect(String(error)).not.toContain("HARNESS_ONLY_PRIVATE_CANARY");
+  });
+  it.each([
+    ["unclosed",{closed:false}],["timeout",{timedOut:true}],["cancel",{cancelled:true}],
+    ["startup",{startupFailed:true}],["output limit",{outputLimit:true}],["termination",{terminationFailed:true}],
+    ["signal",{signal:"SIGTERM"}],["wrong stage",{stage:"android-helper-verify"}],
+    ["missing exit",{exit:null}],["stderr",{stderr:Buffer.from("HARNESS_ONLY_PRIVATE_CANARY")}],
+  ] as const)("preserves original %s error despite a valid-looking finite FAIL",async(_name,flags)=>{
+    const f=mockedReader(),primary=Error("QA_PROCESS_FAILED_OR_CANCELLED");
+    const outcome=apiOutcome({stdout:Buffer.from(apiFail("WARNINGS")),exit:1,...flags});
+    const operation=verifyOwnedHelperApk(async()=>"",observedApi(outcome,primary),()=>{}).then(()=>f.reader.install());
+    await expect(operation).rejects.toBe(primary);expect(f.calls).toEqual([]);
+  });
+  it("does not promote natural FAIL evidence over a distinct retention error",async()=>{
+    const retention=Error("QA_PROCESS_RETENTION_FAILED");
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome({stdout:Buffer.from(apiFail("WARNINGS")),exit:1}),retention),()=>{})).rejects.toBe(retention);
+  });
+  it("forwards an observer once and preserves its producer retention failure",async()=>{
+    const retention=Error("QA_PROCESS_RETENTION_FAILED"),original=vi.fn(()=>{throw Error("HARNESS_ONLY_PRIVATE_CANARY");});
+    const api=async(observe:ProducerProcessObserver)=>{try {await observe(apiOutcome({stdout:Buffer.from(apiFail("WARNINGS")),exit:1}));}catch {throw retention;}throw Error("HARNESS_UNREACHABLE");};
+    await expect(verifyOwnedHelperApk(async()=>"",api,()=>{},original)).rejects.toBe(retention);expect(original).toHaveBeenCalledTimes(1);
+  });
+  it("copies the pre-forwarding tuple and refuses observer attempts to repair it",async()=>{
+    const outcome=apiOutcome({timedOut:true,stdout:Buffer.from("HARNESS_ONLY_PRIVATE_CANARY")});
+    const original=vi.fn((row:ProducerProcessObservation)=>{row.timedOut=false;row.stdout=Buffer.from(API_PASS);});
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(outcome,undefined,API_PASS),()=>{},original)).rejects.toThrow(API_PROTOCOL_REFUSED);
+    expect(original).toHaveBeenCalledTimes(1);
+  });
+  it("rejects duplicate callbacks without forwarding the original observer twice",async()=>{
+    const original=vi.fn(),retention=Error("QA_PROCESS_RETENTION_FAILED");
+    const api=async(observe:ProducerProcessObserver)=>{try {await observe(apiOutcome());await observe(apiOutcome());}catch {throw retention;}return API_PASS;};
+    await expect(verifyOwnedHelperApk(async()=>"",api,()=>{},original)).rejects.toBe(retention);expect(original).toHaveBeenCalledTimes(1);
+  });
+  it("does not admit before an async original observer has settled",async()=>{
+    const gate=deferred<void>();let pending:Promise<void>|undefined;
+    const api=async(observe:ProducerProcessObserver)=>{pending=Promise.resolve(observe(apiOutcome()));return API_PASS;};
+    const original=async()=>{await gate.promise;};
+    await expect(verifyOwnedHelperApk(async()=>"",api,()=>{},original)).rejects.toThrow(API_PROTOCOL_REFUSED);
+    gate.resolve(undefined);await pending;
+  });
+  it.each([{closed:false},{timedOut:true},{signal:"SIGTERM" as const}])("rejects contradictory resolved PASS process tuple %o",async flags=>{
+    const f=mockedReader();
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome(flags)),()=>{}).then(()=>f.reader.install())).rejects.toThrow(API_PROTOCOL_REFUSED);
+    expect(f.calls).toEqual([]);
+  });
+  it("cannot reuse a preceding call's observed PASS",async()=>{
+    await verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome()),()=>{});
+    await expect(verifyOwnedHelperApk(async()=>"",async()=>API_PASS,()=>{})).rejects.toThrow(API_PROTOCOL_REFUSED);
+  });
+  it("keeps concurrent invocations' finite evidence separate",async()=>{
+    const gate=deferred<void>();
+    const rejected=verifyOwnedHelperApk(async()=>"",async observe=>{await gate.promise;await observe(apiOutcome({stdout:Buffer.from(apiFail("IDENTITY")),exit:1}));throw Error("QA_PROCESS_FAILED_OR_CANCELLED");},()=>{});
+    await verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome()),()=>{});gate.resolve(undefined);
+    await expect(rejected).rejects.toThrow("ANDROID_HINT_READER_API_IDENTITY_REFUSED");
+  });
+  it.each(["apk","jar","source","class","expectedDer","tool"])("rejects changed %s bytes after API observation and before installation",async name=>{
+    const f=mockedReader(),file=path.join(path.dirname(f.apk),name+".fixture");writeFileSync(file,"HARNESS_ONLY_ORIGINAL");
+    const binding=helperInputBinding({[name]:{file,max:name==="expectedDer"?16384:5000000}});
+    const operation=verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome()),binding.assertUnchanged,()=>{writeFileSync(file,"HARNESS_ONLY_CHANGED");}).then(()=>f.reader.install());
+    await expect(operation).rejects.toThrow("ANDROID_HINT_READER_INPUT_CHANGED");expect(f.calls).toEqual([]);
+  });
+  it("rejects mutation during mandatory CLI verification before API starts",async()=>{
+    const f=mockedReader(),binding=helperInputBinding({apk:{file:f.apk}}),api=observedApi(apiOutcome());
+    await expect(verifyOwnedHelperApk(async()=>{writeFileSync(f.apk,"HARNESS_ONLY_CHANGED");return "";},api,binding.assertUnchanged)).rejects.toThrow("ANDROID_HINT_READER_INPUT_CHANGED");
+    expect(api).not.toHaveBeenCalled();expect(f.calls).toEqual([]);
+  });
+  it.each(["builder","source","copy","expectedDer","keystore"])("refuses an initial %s baseline that differs from its earlier trusted byte anchor",name=>{
+    const f=mockedReader(),file=path.join(path.dirname(f.apk),name+"-anchor.fixture"),trusted=Buffer.from("HARNESS_ONLY_TRUSTED_BYTES");
+    writeFileSync(file,"HARNESS_ONLY_CHANGED_BEFORE_CAPTURE");
+    const error=(()=>{try {helperInputBinding({[name]:{file,expectedSha256:digest(trusted)}});}catch(error){return error as Error;}return undefined;})();
+    expect(error?.message).toBe("ANDROID_HINT_READER_INPUT_CHANGED");expect(f.calls).toEqual([]);
+    for(const text of [file,"HARNESS_ONLY_TRUSTED_BYTES","HARNESS_ONLY_CHANGED_BEFORE_CAPTURE",digest(trusted)]) {
+      expect(String(error)).not.toContain(text);expect(JSON.stringify(error)).not.toContain(text);
+    }
+  });
+  it("accepts an exact initial anchor and continues to enforce it after observation",async()=>{
+    const f=mockedReader(),file=path.join(path.dirname(f.apk),"matching-anchor.fixture"),trusted=Buffer.from("HARNESS_ONLY_TRUSTED_BYTES");
+    writeFileSync(file,trusted);const binding=helperInputBinding({source:{file,expectedSha256:digest(trusted)}});
+    expect(binding.hashes.source).toBe(digest(trusted));
+    await verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome()),binding.assertUnchanged);
+    await expect(verifyOwnedHelperApk(async()=>"",observedApi(apiOutcome()),binding.assertUnchanged,()=>{writeFileSync(file,"HARNESS_ONLY_CHANGED");})).rejects.toThrow("ANDROID_HINT_READER_INPUT_CHANGED");
+    expect(f.calls).toEqual([]);
+  });
+  it("refuses a malformed private anchor without serializing its value",()=>{
+    const f=mockedReader();const error=(()=>{try {helperInputBinding({source:{file:f.apk,expectedSha256:"HARNESS_ONLY_PRIVATE_ANCHOR"}});}catch(error){return error as Error;}return undefined;})();
+    expect(error?.message).toBe("ANDROID_HINT_READER_INPUT_CHANGED");expect(String(error)).not.toContain("HARNESS_ONLY_PRIVATE_ANCHOR");expect(JSON.stringify(error)).not.toContain("HARNESS_ONLY_PRIVATE_ANCHOR");
+  });
+  it("retains the 16KiB expected-DER file boundary on every recheck",()=>{
+    const f=mockedReader(),file=path.join(path.dirname(f.apk),"public-der-bound.fixture");writeFileSync(file,Buffer.alloc(16384,1));
+    const binding=helperInputBinding({expectedDer:{file,max:16384}});expect(()=>binding.assertUnchanged()).not.toThrow();
+    writeFileSync(file,Buffer.alloc(16385,1));expect(()=>binding.assertUnchanged()).toThrow("ANDROID_HINT_READER_FILE_REFUSED");
+  });
 });

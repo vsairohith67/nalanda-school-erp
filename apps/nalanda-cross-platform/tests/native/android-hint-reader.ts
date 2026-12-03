@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
+import { producerProcess, type ProducerProcessObserver, type ProducerProcessObservation } from "../../../../scripts/portable/producer-process";
 
 export const hintReaderPackage = "com.nalandaps.qa.snapshot";
 export const hintReaderComponent = `${hintReaderPackage}/.SnapshotInstrumentation`;
@@ -93,6 +93,7 @@ function canonicalHintXml(xml:string):string {
 }
 
 /** Only the freshly generated one-alias, nonrotation helper producer may use this.
+ * Reference parser only; not called by the runtime ownership/admission path.
  * The CLI is not an all-history verifier. Every printed certificate is bound to
  * the freshly exported owned alias DER; human fingerprint values grant no trust.
  */
@@ -129,6 +130,59 @@ export function ownedHelperCertificate(output:string, expectedDer:Buffer) {
   return {sha256:digest(expected),printedCertificates:count,scope:"FRESH_ONE_ALIAS_NONROTATION_HELPER" as const};
 }
 
+const apiProtocol = "NPS_HELPER_APK_VERIFY_V1";
+const apiReasons = ["INPUT","EXPECTED_DER","VERIFY","ERRORS","WARNINGS","SIGNER_SET","IDENTITY","LINEAGE","IGNORED_V1","STAMP","API_UNAVAILABLE","API_EXCEPTION"] as const;
+type ApiReason = typeof apiReasons[number];
+const apiRefusal = "ANDROID_HINT_READER_API_PROTOCOL_REFUSED";
+function apiFrame(stdout:Buffer,stderr:Buffer):"PASS"|ApiReason|null {
+  if(!Buffer.isBuffer(stdout)||!Buffer.isBuffer(stderr)||stdout.length===0||stdout.length>128||stderr.length!==0||!stdout.every(byte=>byte<=127))return null;
+  const text=stdout.toString("ascii");
+  if(text===`${apiProtocol} PASS\n`)return "PASS";
+  for(const reason of apiReasons)if(text===`${apiProtocol} FAIL ${reason}\n`)return reason;
+  return null;
+}
+/** One invocation, immutable finite snapshot; no raw failed stdout is returned or exposed. */
+async function verifyOwnedHelperApi(run:(observe:ProducerProcessObserver)=>Promise<string>,unchanged:()=>void,observe?:ProducerProcessObserver):Promise<void> {
+  type Snapshot=Readonly<Pick<ProducerProcessObservation,"exit"|"signal"|"timedOut"|"cancelled"|"startupFailed"|"outputLimit"|"terminationFailed"|"closed"> & {stageMatches:boolean;frame:"PASS"|ApiReason|null}>;
+  let snapshot:Snapshot|null=null,calls=0,forwarded=false;
+  const wrapped:ProducerProcessObserver=async outcome=>{
+    assert(++calls===1,apiRefusal);
+    // Copy fixed fields/frame BEFORE forwarding a possibly mutating async observer.
+    snapshot=Object.freeze({exit:outcome.exit,signal:outcome.signal,timedOut:outcome.timedOut,cancelled:outcome.cancelled,startupFailed:outcome.startupFailed,outputLimit:outcome.outputLimit,terminationFailed:outcome.terminationFailed,closed:outcome.closed,stageMatches:outcome.stage==="android-helper-api-verify",frame:apiFrame(outcome.stdout,outcome.stderr)});
+    await observe?.(outcome);forwarded=true;
+  };
+  const natural=(exit:number)=>calls===1 && forwarded && snapshot!==null && snapshot.stageMatches && snapshot.exit===exit && snapshot.signal===null && snapshot.closed===true && snapshot.timedOut===false && snapshot.cancelled===false && snapshot.startupFailed===false && snapshot.outputLimit===false && snapshot.terminationFailed===false;
+  unchanged();let output:string;
+  try {output=await run(wrapped);} catch(error) {
+    const observed=snapshot as Snapshot|null;
+    if(error instanceof Error && error.message==="QA_PROCESS_FAILED_OR_CANCELLED" && natural(1) && observed?.frame && observed.frame!=="PASS") {
+      unchanged();throw Error(`ANDROID_HINT_READER_API_${observed.frame}_REFUSED`);
+    }
+    // In particular, original retention/startup/timeout/unsettled errors win.
+    throw error;
+  }
+  const observed=snapshot as Snapshot|null;
+  assert(natural(0) && observed?.frame==="PASS" && output===`${apiProtocol} PASS\n`,apiRefusal);
+  unchanged();
+}
+/** Mandatory independent CLI verification always precedes the structured ownership gate. */
+export async function verifyOwnedHelperApk(cli:()=>Promise<string>,api:(observe:ProducerProcessObserver)=>Promise<string>,unchanged:()=>void,observe?:ProducerProcessObserver):Promise<void> {
+  unchanged();await cli();unchanged();await verifyOwnedHelperApi(api,unchanged,observe);
+}
+/** Private byte binding; every recheck repeats regular-file, symlink, size and path guards. */
+export function helperInputBinding(files:Readonly<Record<string,{file:string;max?:number;expectedSha256?:string}>>) {
+  const entries=Object.entries(files);assert(entries.length>0 && entries.length<=64,"ANDROID_HINT_READER_INPUT_SET_REFUSED");
+  const saved=entries.map(([name,entry])=>{
+    const real=ownFile(entry.file,entry.max),sha256=digest(readFileSync(real));
+    assert(entry.expectedSha256===undefined || typeof entry.expectedSha256==="string" && /^[a-f0-9]{64}$/.test(entry.expectedSha256) && sha256===entry.expectedSha256,"ANDROID_HINT_READER_INPUT_CHANGED");
+    return Object.freeze({name,file:entry.file,max:entry.max??5000000,real,sha256});
+  });
+  const hashes=Object.freeze(Object.fromEntries(saved.map(entry=>[entry.name,entry.sha256])));
+  return Object.freeze({hashes,assertUnchanged:()=>{
+    for(const entry of saved)assert(ownFile(entry.file,entry.max)===entry.real && digest(readFileSync(entry.real))===entry.sha256,"ANDROID_HINT_READER_INPUT_CHANGED");
+  }});
+}
+
 /** APK binary-manifest readback; only this self-targeted, permission-free helper. */
 export function validateHelperManifest(output:string) {
   assert(output.length <= 32768,"ANDROID_HINT_READER_MANIFEST_REFUSED");
@@ -161,25 +215,41 @@ export async function buildHintReader(aapt:string,productMetadata:string,workspa
   const compile=[...productMetadata.matchAll(/\bcompileSdkVersion='([1-9][0-9]{1,2})'/g)];
   assert(compile.length===1,"ANDROID_HINT_READER_COMPILE_SDK_REFUSED");
   const androidJar=ownFile(path.join(sdkHome,"platforms",`android-${compile[0][1]}`,"android.jar"),100000000);
-  const javaHome=realpathSync(process.env.JAVA_HOME!),tools={javac:ownFile(path.join(javaHome,"bin/javac"),100000000),keytool:ownFile(path.join(javaHome,"bin/keytool"),100000000),aapt:ownFile(aapt,100000000),aapt2:ownFile(path.join(toolDir,"aapt2"),100000000),d8:ownFile(path.join(toolDir,"d8")),zipalign:ownFile(path.join(toolDir,"zipalign"),100000000),apksigner:ownFile(path.join(toolDir,"apksigner"))};
+  const javaHome=realpathSync(process.env.JAVA_HOME!),tools={java:ownFile(path.join(javaHome,"bin/java"),100000000),javac:ownFile(path.join(javaHome,"bin/javac"),100000000),keytool:ownFile(path.join(javaHome,"bin/keytool"),100000000),aapt:ownFile(aapt,100000000),aapt2:ownFile(path.join(toolDir,"aapt2"),100000000),d8:ownFile(path.join(toolDir,"d8")),zipalign:ownFile(path.join(toolDir,"zipalign"),100000000),apksigner:ownFile(path.join(toolDir,"apksigner"))};
+  const apksignerJar=ownFile(path.join(toolDir,"lib/apksigner.jar"),100000000),d8Jar=ownFile(path.join(toolDir,"lib/d8.jar"),100000000);
+  const toolInputs=helperInputBinding({...Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,{file,max:name==="d8"||name==="apksigner"?5000000:100000000}])),apksignerJar:{file:apksignerJar,max:100000000},d8Jar:{file:d8Jar,max:100000000},androidJar:{file:androidJar,max:100000000}});
   // This sibling is outside every native artifact upload path, including private
   // process evidence. Its ephemeral test keystore and helper APK are never uploaded.
   const temp=realpathSync(process.env.RUNNER_TEMP!);assert(realpathSync(path.dirname(output))===temp,"ANDROID_HINT_READER_BUILD_OUTPUT_REFUSED");
   const build=path.join(temp,"native-hint-reader-build-"+randomBytes(16).toString("hex"));assert(!existsSync(build),"ANDROID_HINT_READER_BUILD_OUTPUT_EXISTS");mkdirSync(build,{mode:0o700});
   const run=(stage:string,tool:string,args:string[],env?:Record<string,string>)=>producerProcess({stage,tool,args,env,timeoutMs:30000},build,undefined,observe);
   const version=(await run("android-helper-javac",tools.javac,["--version"])).trim();assert(/^javac 17\.[0-9]+\.[0-9]+(?:[+\w.-]*)?$/.test(version),"ANDROID_HINT_READER_JDK_REFUSED");
+  const source=execFileSync("git",["rev-parse","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim(),tree=execFileSync("git",["show","-s","--format=%T",source],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim();
+  const assertHead=()=>assert(execFileSync("git",["rev-parse","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim()===source,"ANDROID_HINT_READER_SOURCE_MISMATCH");
+  assertHead();
   const sources:Record<string,string>={};
   const builderSource="apps/nalanda-cross-platform/tests/native/android-hint-reader.ts",builderBytes=readFileSync(ownFile(path.join(workspace,...builderSource.split("/"))));
-  assert(execFileSync("git",["show",`HEAD:${builderSource}`],{cwd:workspace,windowsHide:true}).equals(builderBytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");sources[builderSource]=digest(builderBytes);
-  for(const name of ["SnapshotInstrumentation.java","AndroidManifest.xml"]) {
+  assert(execFileSync("git",["show",`${source}:${builderSource}`],{cwd:workspace,windowsHide:true}).equals(builderBytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");sources[builderSource]=digest(builderBytes);
+  for(const name of ["SnapshotInstrumentation.java","AndroidManifest.xml","OwnedHelperApkVerifier.java"]) {
     const relative=sourceRoot+name,original=ownFile(path.join(workspace,...relative.split("/"))),bytes=readFileSync(original);
-    assert(execFileSync("git",["show",`HEAD:${relative}`],{cwd:workspace,windowsHide:true}).equals(bytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");
+    assert(execFileSync("git",["show",`${source}:${relative}`],{cwd:workspace,windowsHide:true}).equals(bytes),"ANDROID_HINT_READER_SOURCE_MISMATCH");
     sources[relative]=digest(bytes);writeFileSync(path.join(build,name),bytes,{flag:"wx",mode:0o600});
   }
+  const sourceInputs=helperInputBinding({builder:{file:path.join(workspace,...builderSource.split("/")),expectedSha256:sources[builderSource]},...Object.fromEntries(["SnapshotInstrumentation.java","AndroidManifest.xml","OwnedHelperApkVerifier.java"].flatMap((name,index)=>[["source"+index,{file:path.join(workspace,...(sourceRoot+name).split("/")),expectedSha256:sources[sourceRoot+name]}],["copy"+index,{file:path.join(build,name),expectedSha256:sources[sourceRoot+name]}]]))});
+  const assertSource=()=>{sourceInputs.assertUnchanged();assertHead();};
+  toolInputs.assertUnchanged();assertSource();
   const classes=path.join(build,"classes");mkdirSync(classes,{mode:0o700});
   await run("android-helper-javac",tools.javac,["-source","8","-target","8","-bootclasspath",androidJar,"-sourcepath","","-implicit:none","-d",classes,path.join(build,"SnapshotInstrumentation.java")]);
   const compiled=["SnapshotInstrumentation.class","SnapshotInstrumentation$BoundedBytes.class"].map(name=>ownFile(path.join(classes,"com/nalandaps/qa/snapshot",name)));
   await run("android-helper-dex",tools.d8,["--lib",androidJar,"--min-api","28","--output",build,...compiled]);ownFile(path.join(build,"classes.dex"));
+  // Host verifier classes have a separate root and NEVER enter D8 or the APK.
+  const hostClasses=path.join(build,"host-classes");mkdirSync(hostClasses,{mode:0o700});
+  await run("android-helper-api-javac",tools.javac,["--release","17","-encoding","UTF-8","-proc:none","-classpath",apksignerJar,"-sourcepath","","-implicit:none","-d",hostClasses,path.join(build,"OwnedHelperApkVerifier.java")]);
+  const hostNames=["OwnedHelperApkVerifier.class","OwnedHelperApkVerifier$Reason.class","OwnedHelperApkVerifier$Refused.class"],hostPackage=path.join(hostClasses,"com/nalandaps/qa/host");
+  assert(JSON.stringify(readdirSync(hostPackage).sort())===JSON.stringify([...hostNames].sort()),"ANDROID_HINT_READER_HOST_CLASSES_REFUSED");
+  const hostCompiled=hostNames.map(name=>ownFile(path.join(hostPackage,name)));
+  const classInputs=helperInputBinding({...Object.fromEntries([...compiled,...hostCompiled].map((file,index)=>["class"+index,{file}])),dex:{file:path.join(build,"classes.dex")}});
+  toolInputs.assertUnchanged();assertSource();classInputs.assertUnchanged();
   const unsigned=path.join(build,"unsigned.apk"),aligned=path.join(build,"aligned.apk"),apk=path.join(build,"helper.apk");
   await run("android-helper-manifest",tools.aapt2,["link","-I",androidJar,"--manifest",path.join(build,"AndroidManifest.xml"),"-o",unsigned]);
   await run("android-helper-package",tools.aapt,["add",unsigned,"classes.dex"]);
@@ -193,14 +263,17 @@ export async function buildHintReader(aapt:string,productMetadata:string,workspa
   assert(digest(readFileSync(ownFile(key)))===keySha256,"ANDROID_HINT_READER_KEYSTORE_CHANGED");
   await run("android-helper-sign",tools.apksigner,["sign","--ks",key,"--ks-key-alias","synthetic-qa-only","--ks-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--key-pass","env:NALANDA_QA_HELPER_TEST_PASSWORD","--out",apk,aligned],env);
   assert(digest(readFileSync(ownFile(key)))===keySha256,"ANDROID_HINT_READER_KEYSTORE_CHANGED");
-  const verification=await run("android-helper-verify",tools.apksigner,["verify","--print-certs-pem",apk]);
-  const ownedCertificate=ownedHelperCertificate(verification,expectedDer);
+  assert(expectedDer.length>0 && expectedDer.length<=16384,"ANDROID_HINT_READER_CERTIFICATE_EXPECTED_DER_REFUSED");
+  try {assert(new X509Certificate(expectedDer).raw.equals(expectedDer));}catch {throw Error("ANDROID_HINT_READER_CERTIFICATE_EXPECTED_DER_REFUSED");}
+  const admissionInputs=helperInputBinding({apk:{file:apk},expectedDer:{file:expectedCert,max:16384,expectedSha256:digest(expectedDer)},keystore:{file:key,expectedSha256:keySha256}});
+  const unchanged=()=>{toolInputs.assertUnchanged();assertSource();classInputs.assertUnchanged();admissionInputs.assertUnchanged();};
+  // CLI crypto verification remains mandatory; human text grants no identity.
+  await verifyOwnedHelperApk(()=>run("android-helper-verify",tools.apksigner,["verify",apk]),observer=>producerProcess({stage:"android-helper-api-verify",tool:tools.java,args:["-classpath",hostClasses+path.delimiter+apksignerJar,"com.nalandaps.qa.host.OwnedHelperApkVerifier",apk,expectedCert],timeoutMs:30000},build,undefined,observer),unchanged,observe);
   validateHelperManifest(await run("android-helper-metadata",tools.aapt,["dump","xmltree",apk,"AndroidManifest.xml"]));
-  ownFile(apk);const sha256=digest(readFileSync(apk));
-  const source=execFileSync("git",["rev-parse","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim(),tree=execFileSync("git",["show","-s","--format=%T","HEAD"],{cwd:workspace,encoding:"utf8",windowsHide:true}).trim();
-  const sdkJars=Object.fromEntries(["d8.jar","apksigner.jar"].map(name=>[name,digest(readFileSync(ownFile(path.join(toolDir,"lib",name),100000000)))]));
-  const receipt={classification:"TEST_ONLY_HELPER_NOT_PRODUCT_OR_PRODUCTION_TRUST",source,tree,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,sources,tools:Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,digest(readFileSync(file))])),sdkJars,platformJarSha256:digest(readFileSync(androidJar)),compileSdk:Number(compile[0][1]),javac:version,apkSha256:sha256,certificateSha256:ownedCertificate.sha256,certificateOwnership:ownedCertificate.scope,printedCertificates:ownedCertificate.printedCertificates};
-  writeFileSync(path.join(output,"hint-reader-build-private.json"),JSON.stringify(receipt),{flag:"wx",mode:0o600});
+  unchanged();ownFile(apk);const sha256=admissionInputs.hashes.apk;
+  const sdkJars={"d8.jar":toolInputs.hashes.d8Jar,"apksigner.jar":toolInputs.hashes.apksignerJar};
+  const receipt={classification:"TEST_ONLY_HELPER_NOT_PRODUCT_OR_PRODUCTION_TRUST",source,tree,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,sources,tools:Object.fromEntries(Object.entries(tools).map(([name,file])=>[name,digest(readFileSync(file))])),sdkJars,platformJarSha256:digest(readFileSync(androidJar)),compileSdk:Number(compile[0][1]),javac:version,apkSha256:sha256,certificateSha256:digest(expectedDer),certificateOwnership:"FRESH_ONE_ALIAS_NONROTATION_HELPER",certificateVerification:"PUBLIC_APKVERIFIER_ALL_EXPOSED_SCHEMES_AND_LINEAGES",hostClassHashes:hostCompiled.map(file=>digest(readFileSync(file)))};
+  unchanged();writeFileSync(path.join(output,"hint-reader-build-private.json"),JSON.stringify(receipt),{flag:"wx",mode:0o600});
   return {apk,sha256};
 }
 
