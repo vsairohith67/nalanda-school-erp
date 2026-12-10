@@ -206,6 +206,17 @@ it("reauthorizes absent/inactive/wrong selected role/explicit deny even on retri
   await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "ACCOUNTANT" } }); await expect(revoke(admin, target, token)).rejects.toThrow("GOVERNANCE_DENIED"); await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "SUPER_ADMIN" } });
   const deny = await db.userPermissionOverride.create({ data: { userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY", reason: "SYNTHETIC explicit deny", createdByUserId: admin.u.id } });
   trace.emit("OVERRIDE", "fixture", 0, 0, null, trace.override(deny));
+  // Prove this default-created denial is effective before exercising revocation.
+  // Keep the database default so an eligibility defect cannot be hidden by fixture dates.
+  const denyCutoff = new Date();
+  const eligibleDeny = await db.userPermissionOverride.findMany({ where: {
+    id: deny.id, userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY",
+    status: "ACTIVE", revokedAt: null, validFrom: { lte: denyCutoff },
+    OR: [{ validUntil: null }, { validUntil: { gt: denyCutoff } }]
+  }, select: { id: true } });
+  const denyStorage = postgres ? "postgresql" : (await db.$queryRaw<Array<{ storage: string }>>`SELECT typeof("validFrom") AS storage FROM "UserPermissionOverride" WHERE "id" = ${deny.id}`)[0]?.storage ?? "missing";
+  expect(["postgresql", "integer", "real", "text", "blob", "null", "missing"]).toContain(denyStorage);
+  expect({ eligibleCount: eligibleDeny.length, validFromNotFuture: deny.validFrom.getTime() <= denyCutoff.getTime(), storage: denyStorage }, "ACTIVE_DENY_PRECONDITION").toMatchObject({ eligibleCount: 1, validFromNotFuture: true });
   await expect(revoke(admin, target, token)).rejects.toThrow("GOVERNANCE_DENIED"); expect(await events(target.tokens.sessionId)).toHaveLength(0); await access(target);
   await db.userPermissionOverride.update({ where: { id: deny.id }, data: { status: "REVOKED", revokedAt: new Date() } }); await revoke(admin, target, token);
   await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { status: "REVOKED", endedAt: new Date(), activeKey: null } }); await expect(revoke(admin, target, token)).rejects.toThrow("AUTHENTICATION_REQUIRED"); expect(await events(target.tokens.sessionId)).toHaveLength(1);
