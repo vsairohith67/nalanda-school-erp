@@ -48,6 +48,28 @@ export function producerProcess(command:ProducerCommand,workspace:string,signal?
  });
 }
 
+export type ProductProcReaders={entries:()=>readonly string[];readStat:(pid:string)=>string};
+/** A disappeared stat entry is normal; unreadable or ambiguous ownership is not.
+ * comm is unescaped and can contain spaces/newlines/parentheses. Only the final
+ * closing parenthesis separates it from the numeric process identity fields. */
+export function productProcessGroupSettled(group:number,readers:ProductProcReaders={entries:()=>readdirSync("/proc"),readStat:pid=>readFileSync(`/proc/${pid}/stat`,"utf8")}):boolean {
+ if(!Number.isSafeInteger(group)||group<1)return false;
+ try{
+  for(const name of readers.entries()){
+   if(!/^\d+$/.test(name))continue;
+   let stat:string;
+   try{stat=readers.readStat(name);}catch(error){const code=(error as NodeJS.ErrnoException)?.code;if(code==="ENOENT"||code==="ESRCH")continue;return false;}
+   const head=/^([1-9]\d*) \(/.exec(stat),end=stat.lastIndexOf(")");
+   if(!head||end<head[0].length||stat[end+1]!==" ")return false;
+   const pid=Number(head[1]),fields=stat.slice(end+2).trim().split(/\s+/);
+   if(!Number.isSafeInteger(pid)||String(pid)!==name||fields.length<3||!"RSDTtXZPI".includes(fields[0])||fields[0].length!==1)return false;
+   if(!/^(0|[1-9]\d*)$/.test(fields[1])||!Number.isSafeInteger(Number(fields[1]))||!/^(0|[1-9]\d*)$/.test(fields[2])||!Number.isSafeInteger(Number(fields[2])))return false;
+   if(Number(fields[2])===group&&fields[0]!=="Z")return false;
+  }
+  return true;
+ }catch{return false;}
+}
+
 export type ProductProcessReceipt={stage:string;commandSha256:string;toolSha256:string|null;exit:number|null;signal:string|null;timedOut:boolean;interrupted:boolean;startupFailed:boolean;ioFailed:boolean;settled:boolean;durationMs:number;stdoutBytes:number;stderrBytes:number;stdoutSha256:string;stderrSha256:string;intentionalShutdown?:boolean};
 export function productEnvironment(root:string):NodeJS.ProcessEnv {
  return {NODE_ENV:"production",PATH:process.platform==="win32"?path.dirname(process.execPath):"/usr/bin:/bin",LANG:"C.UTF-8",HOME:path.join(root,"home"),TMPDIR:path.join(root,"temp"),TEMP:path.join(root,"temp"),TMP:path.join(root,"temp"),XDG_CACHE_HOME:path.join(root,"cache"),...(process.platform==="win32"?{SystemRoot:process.env.SystemRoot}: {})};
@@ -96,7 +118,7 @@ export async function captureProductProcess(command:ProducerCommand,root:string,
     if(closed)return;closed=true;clearTimeout(timer);signal?.removeEventListener("abort",abort);r.exit=code;r.signal=sig;
     // Reconcile the owned group even if its leader reported success. On Windows
     // timeout/interruption cannot prove descendant teardown, so retain the root.
-    if(process.platform!=="win32"&&pid){send("SIGTERM");await new Promise(r=>setTimeout(r,500));send("SIGKILL");await new Promise(r=>setTimeout(r,30));try{for(const name of readdirSync("/proc")){if(!/^\d+$/.test(name))continue;try{const fields=readFileSync(`/proc/${name}/stat`,"utf8").split(") ")[1].split(" ");if(Number(fields[2])===pid&&fields[0]!=="Z")killFailed=true;}catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")killFailed=true;}}}catch{killFailed=true;}}
+    if(process.platform!=="win32"&&pid){send("SIGTERM");await new Promise(r=>setTimeout(r,500));send("SIGKILL");await new Promise(r=>setTimeout(r,30));if(!productProcessGroupSettled(pid))killFailed=true;}
     if(termination)clearTimeout(termination);if(hardStop)clearTimeout(hardStop);
     r.settled=!killFailed&&!(process.platform==="win32"&&(r.timedOut||r.interrupted||r.ioFailed));resolve();
    });
