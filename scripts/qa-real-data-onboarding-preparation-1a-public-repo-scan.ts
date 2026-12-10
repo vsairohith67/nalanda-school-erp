@@ -20,6 +20,8 @@ const allowedRoots = ["config/onboarding", "templates/onboarding", "docs", "lib"
 // Exact native test sources receive the complete text scans, including uncommon
 // XCTest project formats; this grants no directory or global extension exemption.
 const reviewedNativeFiles = new Set(["apps/nalanda-cross-platform/tests/native/android.ts", "apps/nalanda-cross-platform/tests/native/android.test.ts", "apps/nalanda-cross-platform/tests/native/execute.ts", "apps/nalanda-cross-platform/tests/native/diagnostics.ts", "apps/nalanda-cross-platform/tests/native/component.mjs", "apps/nalanda-cross-platform/tests/native/NativeJourney.swift", "apps/nalanda-cross-platform/tests/native/NativeJourney.xcodeproj/project.pbxproj", "apps/nalanda-cross-platform/tests/native/NativeJourney.xcodeproj/xcshareddata/xcschemes/NativeJourney.xcscheme", "apps/nalanda-cross-platform/src/native.ts", "apps/nalanda-cross-platform/src/native-vault-contract.test.ts", "apps/nalanda-cross-platform/tests/native/android-hint-reader.ts", "apps/nalanda-cross-platform/tests/native/android-hint-reader.test.ts", "apps/nalanda-cross-platform/tests/native/android-hint-reader/AndroidManifest.xml", "apps/nalanda-cross-platform/tests/native/android-hint-reader/SnapshotInstrumentation.java", "apps/nalanda-cross-platform/tests/native/android-hint-reader/OwnedHelperApkVerifier.java"]);
+// Exact independently reviewed Save observation source; all content checks remain.
+reviewedNativeFiles.add("apps/nalanda-cross-platform/src/draft-save-observation.ts");
 const onboardingScopedPaths = [
   "config/onboarding", "templates/onboarding", "docs/REAL_DATA_ONBOARDING_PREPARATION.md", "docs/prompts/REAL_DATA_ONBOARDING_1A_R1.md",
   "lib/onboarding-preparation.ts", "scripts/onboarding-preparation.ts",

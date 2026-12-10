@@ -52,6 +52,8 @@ for (const file of [
 // Exact reviewed declaration receives full text checks, not an extension bypass.
 allowedRootFiles.add("scripts/portable/native-minimum-compile.d.mts");
 allowedRootFiles.add("scripts/portable/windows-compiler-ci.d.mts");
+// Exact independently reviewed Save observation source; all content checks remain.
+allowedRootFiles.add("apps/nalanda-cross-platform/src/draft-save-observation.ts");
 const secretPatterns: Array<[string, RegExp]> = [
   ["private-key", /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
   ["github-token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
