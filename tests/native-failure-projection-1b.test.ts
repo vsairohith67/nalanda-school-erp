@@ -1174,3 +1174,58 @@ it("OCCLUSION: observed target extent rejects the rendered footer padding gap as
  f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
  await f.a.tap("Cancel");expect(f.captures()).toBe(2);expect(f.swipes()).toHaveLength(1);expect(navigationDirection(f.swipes()[0])).toBe("forward");expect(occlusionTapCalls(f.calls)).toEqual([["shell","input","tap","217","622"]]);
 });
+
+// DEC03 SOURCE_ONLY: strengthen F delivery preconditions; no device or handler claim.
+it.each([
+ ["draft-purpose","Student, vendor or purpose","Synthetic purpose"],
+ ["draft-amount","Amount (₹)","1.00"],
+] as const)("confirms a new exact nonpassword %s value before a later action",async(id,label,value)=>{
+ let delivered=false,captures=0;const calls:string[][]=[];
+ const a=new Android("source-only-adb","emulator-5580",root);
+ a.captureTreeUsing(async()=>{captures++;return navigationFixtureTree(navigationFixtureField(id,label,{text:delivered?value:""}));});
+ a.run=async args=>{calls.push([...args]);if(args[2]==="text")delivered=true;return "";};
+ await a.confirmedDraftInput(value,label);
+ expect(captures).toBe(2);expect(calls.map(args=>args[2])).toEqual(["tap","text","keyevent"]);
+ expect(calls.filter(args=>args[2]==="text")).toHaveLength(1);
+});
+it.each(["UNCHANGED","PRIVATE_MISMATCH","WRONG_FIELD","ABSENT","DUPLICATE","FOREIGN","PASSWORD","DISABLED","BAD_BOUNDS","CONFLICT"] as const)("refuses successful commands without confirmed F delivery: %s",async condition=>{
+ let captures=0,saveReached=false;const calls:string[][]=[];
+ const original=navigationFixtureField("draft-purpose","Student, vendor or purpose");
+ const value="Synthetic purpose",a=new Android("source-only-adb","emulator-5580",root);
+ a.captureTreeUsing(async()=>{
+  if(++captures===1)return navigationFixtureTree(original);
+  const changes:Record<string,string>={text:value};
+  if(condition==="UNCHANGED")changes.text="";
+  if(condition==="PRIVATE_MISMATCH")changes.text=secret+pin+hostPath;
+  if(condition==="FOREIGN")changes.package="foreign.app";
+  if(condition==="PASSWORD")changes.password="true";
+  if(condition==="DISABLED")changes.enabled="false";
+  if(condition==="BAD_BOUNDS")changes.bounds="[0,0][0,1]";
+  if(condition==="CONFLICT")changes.hint="Amount (₹)";
+  let body=condition==="ABSENT"?"":navigationFixtureField("draft-purpose","Student, vendor or purpose",changes);
+  if(condition==="DUPLICATE")body+=body;
+  if(condition==="WRONG_FIELD")body=original+navigationFixtureField("draft-amount","Amount (₹)",{text:value});
+  return navigationFixtureTree(body);
+ });
+ a.run=async args=>{calls.push([...args]);return "";};
+ const error=await a.confirmedDraftInput(value,"Student, vendor or purpose").then(()=>{saveReached=true;throw Error("HARNESS_UNEXPECTED_PASS");},error=>error);
+ const failure=a.failure(error);expect(saveReached).toBe(false);expect(captures).toBe(2);
+ // Real helper framing rejects foreign packages and password value attributes first.
+ const captureRefusal=condition==="FOREIGN"||condition==="PASSWORD";
+ expect(failure.predicate).toBe(captureRefusal?"UI_TREE_NATIVE_HINT_CAPTURE":"DRAFT_PURPOSE_INPUT_READBACK");
+ expect(failure.cause).toBe(captureRefusal?"ANDROID_NATIVE_HINT_CAPTURE_REFUSED":condition==="BAD_BOUNDS"?"ANDROID_CONTROL_NOT_VISIBLE":"ANDROID_INPUT_VALUE_NOT_CONFIRMED");
+ if(captureRefusal){expect(failure.kind).toBe("UI_ACQUISITION");expect(failure.context).toContain("DRAFT_PURPOSE_INPUT_READBACK");}
+ expect(calls.filter(args=>args[2]==="text")).toHaveLength(1);expect(calls.filter(args=>args[2]==="swipe")).toEqual([]);
+ excluded(failure);expect(String(error)).not.toContain(value);expect(JSON.stringify(error)).not.toContain(value);
+});
+it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED"])("preserves primary readback failure without retry: %s",async code=>{
+ let captures=0;const a=new Android("source-only-adb","emulator-5580",root);
+ a.captureTreeUsing(async()=>{if(++captures===2)throw Error(code);return navigationFixtureTree(navigationFixtureField("draft-purpose","Student, vendor or purpose"));});a.run=async()=>"";
+ const failure=await a.confirmedDraftInput("Synthetic purpose","Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>a.failure(error));
+ expect(captures).toBe(2);expect(failure.cause).toBe(code==="QA_PROCESS_RETENTION_FAILED"?"PRIVATE_RETENTION_FAILED":"CHILD_GROUP_UNRECONCILED");excluded(failure);
+});
+it("keeps F refusal and zero queue mandatory after both exact draft-input confirmations",()=>{
+ const source=readFileSync("apps/nalanda-cross-platform/tests/native/android.ts","utf8");const f=source.slice(source.indexOf('await record("F-remote-reference-draft-refusal"'),source.indexOf('await record("D-explicit-lock-and-os-background"'));
+ expect(f).toContain('await a.confirmedDraftInput("Synthetic purpose", "Student, vendor or purpose")');expect(f).toContain('await a.confirmedDraftInput("1.00", "Amount (₹)")');
+ expect(f).toContain('await a.tap("Save encrypted draft")');expect(f).toContain('await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items")');
+});

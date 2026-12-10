@@ -382,6 +382,19 @@ export class Android {
     await this.step(`${key}_INPUT`,()=>this.run(["shell", "input", "text", value.replaceAll(" ", "%s")]));
     await this.step(`${key}_IME_DISMISS`,()=>this.run(["shell", "input", "keyevent", "KEYCODE_BACK"])); // dismiss actual IME
   }
+  // F-only delivery precondition. Command exit is not confirmation of the field value.
+  // Never publish either operand; one fresh capture, no retyping or new wait budget.
+  async confirmedDraftInput(value:string,label:AndroidInputLabel) {
+    const key=androidInputKey(label);
+    await this.step("F_INPUT_KIND",()=>assert(key==="DRAFT_PURPOSE"||key==="DRAFT_AMOUNT","ANDROID_TEST_INPUT_INVALID"));
+    await this.input(value,false,label);
+    await this.step(`${key}_INPUT_READBACK`,async()=>{
+      const fresh=await this.tree(),fields=androidInputFields(fresh,key);
+      assert(fields.length===1&&fields[0].enabled==="true","ANDROID_INPUT_VALUE_NOT_CONFIRMED");
+      center(fields[0]);
+      assert(fields[0].text===value,"ANDROID_INPUT_VALUE_NOT_CONFIRMED");
+    });
+  }
   async launch() {
     const result = await this.run(["shell", "am", "start", "-W", "-n", `${appId}/.MainActivity`]);
     assert(!/Error:|Exception/.test(result), "ANDROID_ACTIVITY_LAUNCH_REFUSED");this.queueDiscovery=null;
@@ -430,8 +443,8 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     for (const label of ["No remote server configured", "Download encrypted reference data"]) await a.check(label==="No remote server configured"?"F_REMOTE_DISABLED":"F_REFERENCE_DISABLED",()=>assert(t.some(n => n.package === appId && (n.text === label || n["content-desc"] === label) && n.enabled === "false")));
     await a.tap("Workspace");
     // Use ordinary visible fields only; missing references must refuse this draft.
-    await a.input("Synthetic purpose", false, "Student, vendor or purpose");
-    await a.input("1.00", false, "Amount (₹)");
+    await a.confirmedDraftInput("Synthetic purpose", "Student, vendor or purpose");
+    await a.confirmedDraftInput("1.00", "Amount (₹)");
     await a.tap("Save encrypted draft");
     await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items");
   });
