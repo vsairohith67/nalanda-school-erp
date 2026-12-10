@@ -5,7 +5,9 @@ import { androidDraftSaveReport, androidState, androidQueueCount, androidInputKe
 
 type AcquisitionFailure = {predicate:string;cause:string;kind:string;child:ReturnType<typeof processMetadata>|null};
 type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null};
-type Failure = {predicate:string; context:string[]; cause:string; kind:"ASSERTION"|"UI_ACQUISITION"|"CHILD_PROCESS"|"RETENTION"; elapsedMs:number; lastMilestone:string|null; child:ReturnType<typeof processMetadata>|null; state:ReturnType<typeof androidState>|null; stateAgeMs:number|null; acquisitionFailures:number; lastAcquisitionCause:string|null;lastAcquisition:AcquisitionFailure|null;successfulTrees:number;negativePredicateObservations:number;waitObservation:WaitObservation|null;draftSaveObservation?:(ReturnType<typeof androidDraftSaveReport>&{collection:string;cause?:string})};
+type DraftObservationPhase="PRECHECK"|"WORKSPACE_CAPTURE"|"SECURITY_TAP"|"SECURITY_CAPTURE"|"DIAGNOSTIC_TAP"|"REPORT_CAPTURE"|"REPORT_PROJECTION";
+type DraftObservationHit="NOT_EVALUATED"|"CLEAR"|"COVERED"|"UNKNOWN";
+type Failure = {predicate:string; context:string[]; cause:string; kind:"ASSERTION"|"UI_ACQUISITION"|"CHILD_PROCESS"|"RETENTION"; elapsedMs:number; lastMilestone:string|null; child:ReturnType<typeof processMetadata>|null; state:ReturnType<typeof androidState>|null; stateAgeMs:number|null; acquisitionFailures:number; lastAcquisitionCause:string|null;lastAcquisition:AcquisitionFailure|null;successfulTrees:number;negativePredicateObservations:number;waitObservation:WaitObservation|null;draftSaveObservation?:(ReturnType<typeof androidDraftSaveReport>&{collection:string;cause?:string;phase:DraftObservationPhase;lastTapHit:DraftObservationHit})};
 class AndroidFailure extends Error {
   constructor(readonly diagnostic:Failure) {super("ANDROID_FINITE_PREDICATE_FAILED");}
 }
@@ -249,23 +251,27 @@ export class Android {
   // scrolling, input/retry, JS injection, new IPC or private DB/log extraction.
   async observeDraftSaveFailure(error: unknown) {
     this.preserveScenarioFailure(error);
-    this.draftSaveObservation={...androidDraftSaveReport([]),collection:"NOT_STARTED"};
+    let phase:DraftObservationPhase="PRECHECK",lastTapHit:DraftObservationHit="NOT_EVALUATED";
+    this.draftSaveObservation={...androidDraftSaveReport([]),collection:"NOT_STARTED",phase,lastTapHit};
     if(this.unsettled || this.hintCaptureFailed || this.fatal(error)) return;
     const tapOnce=async(tree:UiNode[],label:string)=>{
+      lastTapHit="NOT_EVALUATED";
       assert(capture(tree) && !knownLocked(tree) && !this.unsettled && !this.hintCaptureFailed,"ANDROID_CONTROL_HIT_UNKNOWN");
       const target=control(tree,label),hit=tapHit(tree,target);
+      lastTapHit=hit.state;
       assert.equal(hit.state,"CLEAR","ANDROID_CONTROL_HIT_UNKNOWN");
       await this.run(["shell","input","tap",...center(target)]);
     };
     try {
-      const workspace=await this.tree();
-      await tapOnce(workspace,"Security");
-      const security=await this.tree();
-      await tapOnce(security,"Prepare redacted diagnostics");
-      const report=await this.tree();
-      this.draftSaveObservation={...androidDraftSaveReport(report),collection:"ONE_SHOT_COMPLETED"};
+      phase="WORKSPACE_CAPTURE";const workspace=await this.tree();
+      phase="SECURITY_TAP";await tapOnce(workspace,"Security");
+      phase="SECURITY_CAPTURE";const security=await this.tree();
+      phase="DIAGNOSTIC_TAP";await tapOnce(security,"Prepare redacted diagnostics");
+      phase="REPORT_CAPTURE";const report=await this.tree();
+      phase="REPORT_PROJECTION";
+      this.draftSaveObservation={...androidDraftSaveReport(report),collection:"ONE_SHOT_COMPLETED",phase,lastTapHit};
     } catch (observationError) {
-      this.draftSaveObservation={...androidDraftSaveReport([]),collection:"ONE_SHOT_UNAVAILABLE",cause:androidCause(observationError)};
+      this.draftSaveObservation={...androidDraftSaveReport([]),collection:"ONE_SHOT_UNAVAILABLE",cause:androidCause(observationError),phase,lastTapHit};
     }
   }
   async restoreSettings(action:()=>Promise<void>) {
