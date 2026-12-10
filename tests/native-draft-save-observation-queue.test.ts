@@ -1,4 +1,4 @@
-// Real proposed queue, fake explicit IPC/Stronghold ports. No SDK/native process.
+// Real queue and installed Tauri wrapper; fake window IPC, no native backend/process.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DraftSaveEvent } from "@/apps/nalanda-cross-platform/src/draft-save-observation";
 
@@ -13,34 +13,37 @@ const deferred = () => {
 type Write = (event: string) => Promise<void>;
 async function subject(write: Write = async () => undefined) {
   const saved: string[] = [];
-  const invoke = vi.fn(async (command: string, args?: { event: string }) => {
+  const invoke = vi.fn(async (command: string, args?: { event?: string }, options?: unknown) => {
+    if (options !== undefined) throw Error("UNEXPECTED_NATIVE_OPTIONS");
     if (command === "diagnostic_record" && args && Object.keys(args).length === 1 && typeof args.event === "string") {
-      await write(args.event); saved.push(args.event); return;
+      const event = args.event;
+      await write(event); saved.push(event); return;
     }
-    if (command === "diagnostic_export" && args === undefined) return {
+    if (command === "diagnostic_export" && args && Object.keys(args).length === 0) return {
       schemaVersion: 1, appVersion: "0.1.0", platform: "synthetic-port", generatedAtEpoch: 12,
       syncStateCounts: {}, safeEvents: [...saved].reverse().map(safeErrorCode => ({ occurredAtEpoch: 12, safeErrorCode })),
     };
     throw Error("UNEXPECTED_NATIVE_PORT");
   });
-  vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
-  const forbidden = () => { throw Error("STRONGHOLD_RUNTIME_FORBIDDEN"); };
-  vi.doMock("@tauri-apps/plugin-stronghold", () => ({ Stronghold: { load: forbidden }, Location: { generic: forbidden }, Client: forbidden }));
+  // Installed core.js forwards (command, args = {}, options) to this exact port.
+  // Fail every non-diagnostic request; no plugin/Stronghold/backend action runs.
+  const nativeWindow = { __TAURI_INTERNALS__: { invoke } };
+  vi.stubGlobal("window", nativeWindow);
   const native = await import("@/apps/nalanda-cross-platform/src/native");
-  return { native, invoke, saved };
+  return { native, invoke, saved, nativeWindow };
 }
-beforeEach(() => { vi.resetModules(); vi.stubGlobal("window", { __TAURI_INTERNALS__: {} }); });
-afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock("@tauri-apps/api/core"); vi.doUnmock("@tauri-apps/plugin-stronghold"); vi.resetModules(); });
+beforeEach(() => { vi.resetModules(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
 it("F-OBS queue does not retain browser-preview observations for later native delivery", async () => {
   const s = await subject();
   vi.stubGlobal("window", {});
   for (let i = 0; i < 16; i++) expect(s.native.observeDraftSave(entered)).toBeUndefined();
-  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  vi.stubGlobal("window", s.nativeWindow);
   s.native.observeDraftSave(entered);
   await s.native.exportDiagnostics();
   expect(s.saved).toEqual([entered]);
-  expect(s.invoke.mock.calls.filter(([command]) => command === "diagnostic_record")).toEqual([["diagnostic_record", { event: entered }]]);
+  expect(s.invoke.mock.calls.filter(([command]) => command === "diagnostic_record")).toEqual([["diagnostic_record", { event: entered }, undefined]]);
 }, 5000);
 
 it("F-OBS queue rejects unknown event values before the IPC port", async () => {
@@ -48,7 +51,7 @@ it("F-OBS queue rejects unknown event values before the IPC port", async () => {
   expect(s.native.observeDraftSave(canary as DraftSaveEvent)).toBeUndefined();
   await s.native.exportDiagnostics();
   expect(s.saved).toEqual([]);
-  expect(s.invoke.mock.calls).toEqual([["diagnostic_export"]]);
+  expect(s.invoke.mock.calls).toEqual([["diagnostic_export", {}, undefined]]);
   expect(JSON.stringify(s.invoke.mock.calls)).not.toContain(canary);
 }, 5000);
 
@@ -83,7 +86,7 @@ it("F-OBS queue contains write failure and continues without exporting exception
   const exported = await s.native.exportDiagnostics();
   expect(s.saved).toEqual([outcome]);
   expect(exported.safeEvents.map(row => row.safeErrorCode)).toEqual([outcome]);
-  expect(s.invoke.mock.calls).toEqual([["diagnostic_record", { event: entered }], ["diagnostic_record", { event: outcome }], ["diagnostic_export"]]);
+  expect(s.invoke.mock.calls).toEqual([["diagnostic_record", { event: entered }, undefined], ["diagnostic_record", { event: outcome }, undefined], ["diagnostic_export", {}, undefined]]);
   expect(JSON.stringify({ exported, calls: s.invoke.mock.calls })).not.toContain(canary);
 }, 5000);
 
