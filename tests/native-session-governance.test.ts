@@ -18,7 +18,9 @@ import { createNativeAuthRequest, authorizeNativeRequest, exchangeNativeAuthoriz
 import { publicJwkHash, sha256Hex } from "../lib/offline-sync/device-trust";
 import { POST } from "../app/api/native-auth/sessions/[id]/revoke/route";
 import { configuredTrace } from "./helpers/service-trace";
-import { mutateNamedUser } from "../lib/iam/users";
+import { createNamedUser, mutateNamedUser } from "../lib/iam/users";
+import { evaluateEffectivePermission } from "../lib/iam/effective-access";
+import { isOperationalReleaseFeatureEnabled, REAL_USER_ACCESS_READINESS_FEATURE } from "../lib/release-feature-flag-runtime";
 import { hashPassword } from "../lib/password";
 import { operationPolicy } from "../lib/security-resilience";
 import { NativeGovernanceFixtureLifetime } from "./helpers/native-governance-fixture-lifetime";
@@ -169,6 +171,105 @@ it("real last-active-Super-Admin protection rejects suspension and role end", as
   expect((await db.user.findUniqueOrThrow({ where: { id: last.u.id } })).isActive).toBe(true);
   expect((await db.userRoleAssignment.findUniqueOrThrow({ where: { id: last.assignment.id } })).status).toBe("ACTIVE");
 });
+// Observe authored start times without replacing a query, transaction, or clock.
+function observeOverrideStarts(client: PrismaClient, starts: Array<number | null>): PrismaClient {
+  return new Proxy(client, {
+    get(target, key) {
+      if (key === "$transaction") return (run: any, options: any) => target.$transaction(tx => run(new Proxy(tx, {
+        get(transaction, delegate) {
+          if (delegate === "userPermissionOverride") return new Proxy(transaction.userPermissionOverride, {
+            get(model, operation) {
+              if (operation === "create") return (input: any) => {
+                starts.push(input.data.validFrom instanceof Date ? input.data.validFrom.getTime() : null);
+                return model.create(input);
+              };
+              const value = Reflect.get(model, operation);
+              return typeof value === "function" ? value.bind(model) : value;
+            }
+          });
+          const value = Reflect.get(transaction, delegate);
+          return typeof value === "function" ? value.bind(transaction) : value;
+        }
+      })), options);
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+it("real IAM includes an immediate deny at its exact start, excludes a future deny, and excludes revoked denies", async () => {
+  const actor = await user("ACCOUNTANT"), startsAt = new Date();
+  const deny = await db.userPermissionOverride.create({ data: {
+    userId: actor.u.id, permission: "VIEW_PAYMENTS", effect: "DENY", validFrom: startsAt,
+    reason: "SYNTHETIC exact activation boundary", createdByUserId: actor.u.id
+  } });
+  const decide = (now: Date) => evaluateEffectivePermission(db, {
+    userId: actor.u.id, sessionId: actor.web.sessionId, roleAssignmentId: actor.assignment.id,
+    permission: "VIEW_PAYMENTS", now
+  });
+  // Caller-supplied cutoffs exercise the real SQL filter; the host clock stays real.
+  expect(await decide(new Date(startsAt.getTime() - 1))).toMatchObject({ allowed: true, source: "BASE_ROLE" });
+  expect(await decide(startsAt)).toMatchObject({ allowed: false, source: "USER_DENY" });
+  await db.userPermissionOverride.update({ where: { id: deny.id }, data: { status: "REVOKED", revokedAt: new Date() } });
+  expect(await decide(startsAt)).toMatchObject({ allowed: true, source: "BASE_ROLE" });
+});
+it("named-user creation authors an immediate deny on the role clock while keeping the account pending", async () => {
+  // Exercise this supported default-off creation route without overriding its release gate.
+  expect(isOperationalReleaseFeatureEnabled(REAL_USER_ACCESS_READINESS_FEATURE)).toBe(false);
+  const governor = await user(), password = `Synthetic-${randomUUID()}-A1!`, authoredStarts: Array<number | null> = [];
+  await db.user.update({ where: { id: governor.u.id }, data: { passwordHash: await hashPassword(password) } });
+  const created = await createNamedUser(observeOverrideStarts(db, authoredStarts), {
+    user: { ...governor.u, roleAssignmentId: governor.assignment.id } as any, sessionId: governor.web.sessionId
+  }, {
+    name: "SYNTHETIC pending clock control", username: `synthetic-clock-${randomUUID()}`,
+    roles: ["VIEWER"], activationMethod: "PENDING", overrides: [{ permission: "VIEW_STUDENTS", effect: "DENY" }],
+    reauthPassword: password, reason: "SYNTHETIC immediate override creation"
+  });
+  const pending = await db.user.findUniqueOrThrow({ where: { iamPublicKey: created.handle } });
+  const role = await db.userRoleAssignment.findFirstOrThrow({ where: { userId: pending.id, role: "VIEWER" } });
+  const deny = await db.userPermissionOverride.findFirstOrThrow({ where: { userId: pending.id, permission: "VIEW_STUDENTS" } });
+  // An omitted ORM default fails this assertion even if two clocks happen to agree.
+  expect(authoredStarts).toEqual([role.validFrom.getTime()]);
+  expect(deny.validFrom).toEqual(role.validFrom);
+  expect(deny).toMatchObject({ effect: "DENY", status: "ACTIVE", revokedAt: null });
+  expect(pending).toMatchObject({ isActive: false, lifecycleStatus: "PENDING_ACTIVATION" });
+  expect(await db.authSession.count({ where: { userId: pending.id } })).toBe(0);
+});
+it("ordinary override replacement shares the revocation clock and invalidates the previous session", async () => {
+  const governor = await user(), targetActor = await user("ACCOUNTANT");
+  const password = `Synthetic-${randomUUID()}-A1!`, authoredStarts: Array<number | null> = [];
+  await db.user.update({ where: { id: governor.u.id }, data: { passwordHash: await hashPassword(password) } });
+  const targetUser = await db.user.update({ where: { id: targetActor.u.id }, data: { iamPublicKey: randomUUID() } });
+  const previous = await db.userPermissionOverride.create({ data: {
+    userId: targetUser.id, permission: "VIEW_PAYMENTS", effect: "ALLOW",
+    validFrom: targetActor.assignment.validFrom, activeKey: `${targetUser.id}:VIEW_PAYMENTS`,
+    reason: "SYNTHETIC predecessor", createdByUserId: governor.u.id
+  } });
+  expect(await resolvePersistedSession(db, targetActor.web.cookieValue)).not.toBeNull();
+  await mutateNamedUser(observeOverrideStarts(db, authoredStarts), {
+    user: { ...governor.u, roleAssignmentId: governor.assignment.id } as any, sessionId: governor.web.sessionId
+  }, targetUser.iamPublicKey!, {
+    action: "SET_OVERRIDE", permission: "VIEW_PAYMENTS", effect: "DENY", expectedVersion: targetUser.version,
+    reauthPassword: password, reason: "SYNTHETIC immediate replacement denial"
+  });
+  const ended = await db.userPermissionOverride.findUniqueOrThrow({ where: { id: previous.id } });
+  const current = await db.userPermissionOverride.findFirstOrThrow({ where: { userId: targetUser.id, permission: "VIEW_PAYMENTS", status: "ACTIVE" } });
+  const session = await db.authSession.findUniqueOrThrow({ where: { id: targetActor.web.sessionId } });
+  const changed = await db.user.findUniqueOrThrow({ where: { id: targetUser.id } });
+  expect(ended).toMatchObject({ status: "REVOKED", activeKey: null });
+  expect(ended.revokedAt).not.toBeNull();
+  expect(authoredStarts).toEqual([ended.revokedAt!.getTime()]);
+  expect(current).toMatchObject({ effect: "DENY", supersedesId: previous.id, revokedAt: null });
+  expect(current.validFrom).toEqual(ended.revokedAt);
+  expect(session.revokedAt).toEqual(ended.revokedAt);
+  expect(changed.authorizationVersion).toBe(targetUser.authorizationVersion + 1);
+  expect(await resolvePersistedSession(db, targetActor.web.cookieValue)).toBeNull();
+  // No replacement session is fabricated. Real role-context evaluation at the
+  // authored boundary proves that the persisted denial is already effective.
+  expect(await evaluateEffectivePermission(db, {
+    userId: targetUser.id, roleAssignmentId: targetActor.assignment.id, permission: "VIEW_PAYMENTS", now: current.validFrom
+  })).toMatchObject({ allowed: false, source: "USER_DENY" });
+});
+
 describe.sequential("governed native-session service", () => {
 let admin: Actor, owner: Actor, target: Native;
 // Real session/MFA/native-protocol preparation establishes each independent
@@ -204,10 +305,11 @@ it("reauthorizes absent/inactive/wrong selected role/explicit deny even on retri
   await expect(revokeGovernedNativeSession(db, undefined, target.tokens.sessionId, body)).rejects.toThrow("AUTHENTICATION_REQUIRED");
   await db.user.update({ where: { id: admin.u.id }, data: { isActive: false } }); await expect(revoke(admin, target, token)).rejects.toThrow("AUTHENTICATION_REQUIRED"); await db.user.update({ where: { id: admin.u.id }, data: { isActive: true } });
   await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "ACCOUNTANT" } }); await expect(revoke(admin, target, token)).rejects.toThrow("GOVERNANCE_DENIED"); await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "SUPER_ADMIN" } });
-  const deny = await db.userPermissionOverride.create({ data: { userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY", reason: "SYNTHETIC explicit deny", createdByUserId: admin.u.id } });
+  const denyStartsAt = new Date();
+  const deny = await db.userPermissionOverride.create({ data: { userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY", validFrom: denyStartsAt, reason: "SYNTHETIC explicit deny", createdByUserId: admin.u.id } });
   trace.emit("OVERRIDE", "fixture", 0, 0, null, trace.override(deny));
-  // Prove this default-created denial is effective before exercising revocation.
-  // Keep the database default so an eligibility defect cannot be hidden by fixture dates.
+  // Immediate denial uses the application clock, as the production writers do.
+  // Prove eligibility without backdating or relaxing the authorization filter.
   const denyCutoff = new Date();
   const eligibleDeny = await db.userPermissionOverride.findMany({ where: {
     id: deny.id, userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY",
