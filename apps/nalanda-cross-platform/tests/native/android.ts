@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import type { HelperStage } from "./android-hint-reader";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
-import { androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
+import { androidDraftSaveReport, androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
 type AcquisitionFailure = {predicate:string;cause:string;kind:string;child:ReturnType<typeof processMetadata>|null};
 type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null};
-type Failure = {predicate:string; context:string[]; cause:string; kind:"ASSERTION"|"UI_ACQUISITION"|"CHILD_PROCESS"|"RETENTION"; elapsedMs:number; lastMilestone:string|null; child:ReturnType<typeof processMetadata>|null; state:ReturnType<typeof androidState>|null; stateAgeMs:number|null; acquisitionFailures:number; lastAcquisitionCause:string|null;lastAcquisition:AcquisitionFailure|null;successfulTrees:number;negativePredicateObservations:number;waitObservation:WaitObservation|null};
+type Failure = {predicate:string; context:string[]; cause:string; kind:"ASSERTION"|"UI_ACQUISITION"|"CHILD_PROCESS"|"RETENTION"; elapsedMs:number; lastMilestone:string|null; child:ReturnType<typeof processMetadata>|null; state:ReturnType<typeof androidState>|null; stateAgeMs:number|null; acquisitionFailures:number; lastAcquisitionCause:string|null;lastAcquisition:AcquisitionFailure|null;successfulTrees:number;negativePredicateObservations:number;waitObservation:WaitObservation|null;draftSaveObservation?:(ReturnType<typeof androidDraftSaveReport>&{collection:string;cause?:string})};
 class AndroidFailure extends Error {
   constructor(readonly diagnostic:Failure) {super("ANDROID_FINITE_PREDICATE_FAILED");}
 }
@@ -235,15 +235,39 @@ export class Android {
   private context:string[]=[];
   private unsettled=false;
   private preservedScenarioFailure:Failure|null=null;
+  private draftSaveObservation:Failure["draftSaveObservation"]=undefined;
   private settingsRestore:{status:"NOT_EXECUTED"|"VERIFIED"|"UNRECONCILED";failure:Failure|null}={status:"NOT_EXECUTED",failure:null};
-  beginScenario() {this.queueDiscovery=null;this.scenarioStarted=Date.now();this.milestone=null;this.acquisitionFailures=0;this.acquisitionCause=null;this.lastAcquisition=null;this.successfulTrees=0;this.negativePredicateObservations=0;this.waitObservation=null;this.preservedScenarioFailure=null;}
+  beginScenario() {this.queueDiscovery=null;this.scenarioStarted=Date.now();this.milestone=null;this.acquisitionFailures=0;this.acquisitionCause=null;this.lastAcquisition=null;this.successfulTrees=0;this.negativePredicateObservations=0;this.waitObservation=null;this.preservedScenarioFailure=null;this.draftSaveObservation=undefined;}
   failure(error:unknown):Failure {
-    if(this.preservedScenarioFailure)return this.preservedScenarioFailure;
+    if(this.preservedScenarioFailure)return this.draftSaveObservation ? {...this.preservedScenarioFailure,draftSaveObservation:this.draftSaveObservation} : this.preservedScenarioFailure;
     if(error instanceof AndroidFailure)return error.diagnostic;
     return this.diagnostic("SCENARIO_ASSERTION",error);
   }
   preserveScenarioFailure(error:unknown) {this.preservedScenarioFailure=this.failure(error);}
   settingsRestoration() {return this.settingsRestore;}
+  // Failure-only observation through existing opt-in diagnostics. No wait loop,
+  // scrolling, input/retry, JS injection, new IPC or private DB/log extraction.
+  async observeDraftSaveFailure(error: unknown) {
+    this.preserveScenarioFailure(error);
+    this.draftSaveObservation={...androidDraftSaveReport([]),collection:"NOT_STARTED"};
+    if(this.unsettled || this.hintCaptureFailed || this.fatal(error)) return;
+    const tapOnce=async(tree:UiNode[],label:string)=>{
+      assert(capture(tree) && !knownLocked(tree) && !this.unsettled && !this.hintCaptureFailed,"ANDROID_CONTROL_HIT_UNKNOWN");
+      const target=control(tree,label),hit=tapHit(tree,target);
+      assert.equal(hit.state,"CLEAR","ANDROID_CONTROL_HIT_UNKNOWN");
+      await this.run(["shell","input","tap",...center(target)]);
+    };
+    try {
+      const workspace=await this.tree();
+      await tapOnce(workspace,"Security");
+      const security=await this.tree();
+      await tapOnce(security,"Prepare redacted diagnostics");
+      const report=await this.tree();
+      this.draftSaveObservation={...androidDraftSaveReport(report),collection:"ONE_SHOT_COMPLETED"};
+    } catch (observationError) {
+      this.draftSaveObservation={...androidDraftSaveReport([]),collection:"ONE_SHOT_UNAVAILABLE",cause:androidCause(observationError)};
+    }
+  }
   async restoreSettings(action:()=>Promise<void>) {
     if(this.unsettled){const failure=this.diagnostic("H_SETTINGS_RESTORE",Error("QA_PROCESS_GROUP_UNRECONCILED"));this.settingsRestore={status:"UNRECONCILED",failure};if(!this.preservedScenarioFailure)throw new AndroidFailure(failure);return;}
     try{await action();this.settingsRestore={status:"VERIFIED",failure:null};}
@@ -446,7 +470,9 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     await a.confirmedDraftInput("Synthetic purpose", "Student, vendor or purpose");
     await a.confirmedDraftInput("1.00", "Amount (₹)");
     await a.tap("Save encrypted draft");
-    await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items");
+    try {
+      await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items");
+    } catch(error) { await a.observeDraftSaveFailure(error); throw error; }
   });
   await record("D-explicit-lock-and-os-background", async () => {
     await a.tap("Lock"); await a.locked(); await a.unlock(pin);

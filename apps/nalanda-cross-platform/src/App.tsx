@@ -1,8 +1,9 @@
+import { draftSaveFailure, type DraftSaveStage } from "./draft-save-observation";
 import { completeVaultUnlock } from "./vault-unlock";
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { AlertTriangle, CheckCircle2, CloudOff, FileClock, IndianRupee, LayoutDashboard, LockKeyhole, LogOut, RefreshCcw, ReceiptText, Settings2, ShieldCheck, Wifi } from "lucide-react";
 import { formatCurrency, stateForServerOutcome, syncGuidance, validateDraft, type LocalDraft } from "./domain";
-import { appProfile, exportDiagnostics, isNativeRuntime, openOnlineErp, recordDiagnostic, resetLocalCache, VaultSession, type AppProfile, type DiagnosticEvent } from "./native";
+import { appProfile, exportDiagnostics, isNativeRuntime, openOnlineErp, recordDiagnostic, observeDraftSave, resetLocalCache, VaultSession, type AppProfile, type DiagnosticEvent } from "./native";
 import { APP_VERSION, invalidateNativeCredentialWork, nativeCredentialGeneration, listenForNativeAuthorization, nativeSessionRequest, refreshNativeTokens, sha256Hex, startNativeAuthorization, usableNativeAccess, versionAtLeast, type NativeTokens } from "./auth";
 import { NativeOfflineStorageAdapter, type OfflineMutationEnvelope, type ReferencePack } from "./offline-adapter";
 import { ReferenceRefresh, type RefreshState } from "./reference-refresh";
@@ -70,19 +71,31 @@ export function App() {
   }, [vault]);
 
   async function saveDraft() {
+    observeDraftSave("DRAFT_SAVE_ENTERED");
+    let observedStage: DraftSaveStage = "VALIDATION";
     try {
       const localDraft = validateDraft(form);
+      observedStage = "CONTRACT";
       const contract = referencePack ? buildDraftContract(form, referencePack) : null;
-      if (isNativeRuntime() && !contract) throw new Error("Connect once and download current reference data before creating an offline draft.");
+      if (isNativeRuntime() && !contract) {
+        observedStage = "REFERENCE_REQUIRED";
+        throw new Error("Connect once and download current reference data before creating an offline draft.");
+      }
       const draft: LocalDraft = { ...localDraft, payload: contract?.payload ?? {}, referenceSnapshotVersion: referencePack?.snapshotVersion ?? "", baseEntityVersion: contract?.baseEntityVersion ?? null };
       if (isNativeRuntime()) {
-        if (!adapter) throw new Error("Unlock the encrypted app workspace first.");
+        if (!adapter) { observedStage = "VAULT_UNAVAILABLE"; throw new Error("Unlock the encrypted app workspace first."); }
+        observedStage = "STORAGE";
         await adapter.drafts.put(draft);
       }
+      observedStage = "COMPLETION";
       setDrafts((current) => [draft, ...current]);
       setForm((current) => ({ ...current, summary: "", amount: "" }));
       setNotice("Draft saved locally. It is not a receipt or server-posted transaction.");
-    } catch (error) { setNotice(error instanceof Error ? error.message : "Draft could not be saved."); }
+      observeDraftSave("DRAFT_SAVE_LOCAL_SAVED");
+    } catch (error) {
+      observeDraftSave(draftSaveFailure(observedStage, error));
+      setNotice(error instanceof Error ? error.message : "Draft could not be saved.");
+    }
   }
 
   const activeVault=useRef<VaultSession|null>(null);
@@ -254,7 +267,7 @@ export function App() {
         {!online || !profile.remoteConfigured ? <div className="offline-banner"><CloudOff /><div><strong>{!online ? "You are offline." : "No remote server is configured."}</strong><span>Drafts stay encrypted on this device and sync only after server permission, device and business-rule checks.</span></div></div> : null}
         {compatibility !== "UNKNOWN" && compatibility !== "READY" ? <div className="offline-banner" role="alert"><AlertTriangle /><div><strong>{compatibility.replaceAll("_", " ")}</strong><span>Server mutation is blocked. Local encrypted drafts are preserved for review after the condition is resolved.</span></div></div> : null}
         {refreshState ? <div role="status" aria-live="polite" data-reference-refresh={JSON.stringify(refreshState)}>Reference refresh: {refreshState.stage.toLowerCase().replaceAll("_", " ")}</div> : null}
-        {notice ? <div className="notice" role="status">{notice}<button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div> : null}
+        {notice ? <div id="native-app-notice" className="notice" role="status">{notice}<button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div> : null}
 
         {active === "workspace" || active === "drafts" ? <>
           <section className="summary-grid" aria-label="Workspace summary">
@@ -352,7 +365,7 @@ function sectionTitle(section: string) { return section === "activity" ? "Sync a
 function InfoSection({ active, openOnline, connect, refresh, wipe, diagnosticExport, remoteConfigured, referenceReady, appVersion, compatibility }: { active: string; openOnline: () => void; connect: () => void; refresh: () => void; wipe: (confirmation: string) => void; diagnosticExport: typeof exportDiagnostics; remoteConfigured: boolean; referenceReady: boolean; appVersion: string; compatibility: string }) {
   const [resetArmed, setResetArmed] = useState(false); const [confirmation, setConfirmation] = useState(""); const [diagnostics, setDiagnostics] = useState("");
   if (active === "activity") return <section className="panel info-panel"><FileClock /><p className="eyebrow">PRIVACY-SAFE HISTORY</p><h2>Every transition is explicit</h2><p>Accepted, duplicate, conflict, rejected and retry-later outcomes are kept separately. A conflict never overwrites server data automatically.</p><button className="secondary" onClick={openOnline}>Open governed online ERP</button></section>;
-  return <section className="panel info-panel"><ShieldCheck /><p className="eyebrow">DEVICE SECURITY</p><h2>The server still decides</h2><p>App unlock protects local encrypted data. Server access additionally requires an active user, current role assignment, approved device, current authorization versions and both release flags.</p><div className="security-list"><span><CheckCircle2 />App {appVersion} · compatibility {compatibility.replaceAll("_", " ")}</span><span><CheckCircle2 />No password stored in this app</span><span><CheckCircle2 />Rotating, revocable native session</span><span><CheckCircle2 />Background, inactivity and failed-attempt lock</span></div><button className="primary" disabled={!remoteConfigured} onClick={connect}>{remoteConfigured ? "Connect through system browser" : "No remote server configured"}</button><button className="secondary" disabled={!remoteConfigured} onClick={refresh} style={{ marginTop: 12 }}>{referenceReady ? "Refresh encrypted reference data" : "Download encrypted reference data"}</button><button className="secondary" style={{ marginTop: 12 }} onClick={() => void diagnosticExport().then((report) => setDiagnostics(JSON.stringify(report, null, 2)))}>Prepare redacted diagnostics</button>{diagnostics ? <label>Opt-in diagnostic report (contains no draft payload)<textarea readOnly rows={8} value={diagnostics} /></label> : null}{resetArmed ? <div className="reset-boundary"><p>This permanently erases encrypted local drafts, outbox, cached references, device key and session material. Unsynced drafts cannot be recovered.</p><label htmlFor="reset-confirmation">Type ERASE LOCAL DRAFTS<input id="reset-confirmation" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="danger" disabled={confirmation !== "ERASE LOCAL DRAFTS"} onClick={() => wipe(confirmation)}>Erase this app's local data</button><button className="secondary" onClick={() => { setResetArmed(false); setConfirmation(""); }}>Cancel</button></div> : <button className="danger" style={{ marginTop: 12 }} onClick={() => setResetArmed(true)}>Reset app data</button>}</section>;
+  return <section className="panel info-panel"><ShieldCheck /><p className="eyebrow">DEVICE SECURITY</p><h2>The server still decides</h2><p>App unlock protects local encrypted data. Server access additionally requires an active user, current role assignment, approved device, current authorization versions and both release flags.</p><div className="security-list"><span><CheckCircle2 />App {appVersion} · compatibility {compatibility.replaceAll("_", " ")}</span><span><CheckCircle2 />No password stored in this app</span><span><CheckCircle2 />Rotating, revocable native session</span><span><CheckCircle2 />Background, inactivity and failed-attempt lock</span></div><button className="primary" disabled={!remoteConfigured} onClick={connect}>{remoteConfigured ? "Connect through system browser" : "No remote server configured"}</button><button className="secondary" disabled={!remoteConfigured} onClick={refresh} style={{ marginTop: 12 }}>{referenceReady ? "Refresh encrypted reference data" : "Download encrypted reference data"}</button><button className="secondary" style={{ marginTop: 12 }} onClick={() => void diagnosticExport().then((report) => setDiagnostics(JSON.stringify(report, null, 2)))}>Prepare redacted diagnostics</button>{diagnostics ? <label htmlFor="native-redacted-diagnostics">Opt-in diagnostic report (contains no draft payload)<textarea id="native-redacted-diagnostics" readOnly rows={8} value={diagnostics} /></label> : null}{resetArmed ? <div className="reset-boundary"><p>This permanently erases encrypted local drafts, outbox, cached references, device key and session material. Unsynced drafts cannot be recovered.</p><label htmlFor="reset-confirmation">Type ERASE LOCAL DRAFTS<input id="reset-confirmation" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="danger" disabled={confirmation !== "ERASE LOCAL DRAFTS"} onClick={() => wipe(confirmation)}>Erase this app's local data</button><button className="secondary" onClick={() => { setResetArmed(false); setConfirmation(""); }}>Cancel</button></div> : <button className="danger" style={{ marginTop: 12 }} onClick={() => setResetArmed(true)}>Reset app data</button>}</section>;
 }
 
 export function LockScreen({ onUnlock, profile, lockFailure = false }: { onUnlock: (pin: string) => Promise<void>; profile: AppProfile; lockFailure?: boolean }) {

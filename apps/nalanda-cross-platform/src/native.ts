@@ -1,3 +1,4 @@
+import { draftSaveEvents, type DraftSaveEvent } from "./draft-save-observation";
 import { invoke } from "@tauri-apps/api/core";
 import { Stronghold, Location, Client } from "@tauri-apps/plugin-stronghold";
 
@@ -5,7 +6,7 @@ export type AppProfile = { name: string; origin: string | null; remoteConfigured
 export type CachedEnvelope = { recordId: string; recordType: string; nonce: string; ciphertext: string; aadHash: string; updatedAt: string };
 type UnlockGuardState = { failedAttempts: number; retryAfterSeconds: number };
 type VaultSnapshotState = { path: string; exists: boolean };
-export type DiagnosticEvent = "VAULT_LOCKED" | "AUTHORIZATION_FAILED" | "REFERENCE_REFRESHED" | "REFERENCE_REFRESH_FAILED" | "SYNC_ACCEPTED" | "SYNC_CONFLICT" | "SYNC_REJECTED" | "SYNC_RETRY_LATER" | "DEVICE_REVOKED";
+export type DiagnosticEvent = DraftSaveEvent | "VAULT_LOCKED" | "AUTHORIZATION_FAILED" | "REFERENCE_REFRESHED" | "REFERENCE_REFRESH_FAILED" | "SYNC_ACCEPTED" | "SYNC_CONFLICT" | "SYNC_REJECTED" | "SYNC_RETRY_LATER" | "DEVICE_REVOKED";
 export type DiagnosticExport = { schemaVersion: 1; appVersion: string; platform: string; generatedAtEpoch: number; syncStateCounts: Record<string, number>; safeEvents: Array<{ occurredAtEpoch: number; safeErrorCode: string }> };
 
 const CLIENT_NAME = "nalanda-native";
@@ -62,8 +63,20 @@ export async function recordDiagnostic(event: DiagnosticEvent) {
   await invoke("diagnostic_record", { event });
 }
 
+// Observation I/O never delays or authorizes Save. The bounded FIFO only makes
+// the existing opt-in export wait for accepted observation writes to settle.
+let saveObservationTail: Promise<void> = Promise.resolve();
+let pendingSaveObservations = 0;
+export function observeDraftSave(event: DraftSaveEvent): void {
+  if (!isNativeRuntime() || !draftSaveEvents.includes(event) || pendingSaveObservations >= 16) return;
+  pendingSaveObservations++;
+  saveObservationTail = saveObservationTail.then(() => recordDiagnostic(event))
+    .catch(() => undefined).finally(() => { pendingSaveObservations--; });
+}
+
 export async function exportDiagnostics(): Promise<DiagnosticExport> {
   if (!isNativeRuntime()) return { schemaVersion: 1, appVersion: "0.1.0", platform: "browser-preview", generatedAtEpoch: Math.floor(Date.now() / 1000), syncStateCounts: {}, safeEvents: [] };
+  await saveObservationTail;
   return invoke<DiagnosticExport>("diagnostic_export");
 }
 

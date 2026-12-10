@@ -122,6 +122,17 @@ enum DiagnosticEvent {
     SyncRetryLater,
     DeviceRevoked,
     LocalWipe,
+    DraftSaveEntered,
+    DraftSaveValidationType,
+    DraftSaveValidationSummary,
+    DraftSaveValidationAmount,
+    DraftSaveValidationOther,
+    DraftSaveContractError,
+    DraftSaveReferenceRequired,
+    DraftSaveVaultUnavailable,
+    DraftSaveStorageError,
+    DraftSaveLocalSaved,
+    DraftSaveOtherError,
 }
 
 impl DiagnosticEvent {
@@ -139,6 +150,17 @@ impl DiagnosticEvent {
             Self::SyncRetryLater => "SYNC_RETRY_LATER",
             Self::DeviceRevoked => "DEVICE_REVOKED",
             Self::LocalWipe => "LOCAL_WIPE",
+            Self::DraftSaveEntered => "DRAFT_SAVE_ENTERED",
+            Self::DraftSaveValidationType => "DRAFT_SAVE_VALIDATION_TYPE",
+            Self::DraftSaveValidationSummary => "DRAFT_SAVE_VALIDATION_SUMMARY",
+            Self::DraftSaveValidationAmount => "DRAFT_SAVE_VALIDATION_AMOUNT",
+            Self::DraftSaveValidationOther => "DRAFT_SAVE_VALIDATION_OTHER",
+            Self::DraftSaveContractError => "DRAFT_SAVE_CONTRACT_ERROR",
+            Self::DraftSaveReferenceRequired => "DRAFT_SAVE_REFERENCE_REQUIRED",
+            Self::DraftSaveVaultUnavailable => "DRAFT_SAVE_VAULT_UNAVAILABLE",
+            Self::DraftSaveStorageError => "DRAFT_SAVE_STORAGE_ERROR",
+            Self::DraftSaveLocalSaved => "DRAFT_SAVE_LOCAL_SAVED",
+            Self::DraftSaveOtherError => "DRAFT_SAVE_OTHER_ERROR",
         }
     }
 }

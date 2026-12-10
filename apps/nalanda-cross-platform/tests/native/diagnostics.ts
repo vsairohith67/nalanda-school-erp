@@ -1,3 +1,4 @@
+import { draftSaveEvents } from "../../src/draft-save-observation";
 // Narrow projections for the existing native process/scenario evidence; no raw text escapes.
 export const nativeScenarios = ["A-clean-launch", "B-invalid-pin", "C-local-vault-empty", "F-remote-reference-draft-refusal", "D-explicit-lock-and-os-background", "E-cold-restart-wrong-pin", "G-reset-cancel-confirm", "H-platform-accessibility-layout"] as const;
 export const controlLabels = {
@@ -114,6 +115,51 @@ export function androidQueueCount(tree: readonly UiNode[]): "UNKNOWN"|"ZERO"|"NO
   const counts = new Set(labels.filter(value => /^(?:0|[1-9][0-9]*) items$/.test(value)));
   return counts.size === 0 ? "UNKNOWN" : counts.size > 1 ? "AMBIGUOUS" : counts.has("0 items") ? "ZERO" : "NONZERO";
 }
+
+// No raw notice/report text leaves these exact-label and fixed-enum projections.
+const draftNotices = {
+  VALIDATION_TYPE: "Choose an allowed draft type.",
+  VALIDATION_SUMMARY: "Enter a short summary between 3 and 120 characters.",
+  VALIDATION_AMOUNT: "Enter a valid positive amount.",
+  REFERENCE_REQUIRED: "Connect once and download current reference data before creating an offline draft.",
+  VAULT_UNAVAILABLE: "Unlock the encrypted app workspace first.",
+  LOCAL_SAVED: "Draft saved locally. It is not a receipt or server-posted transaction.",
+} as const;
+export function androidDraftNotice(tree: readonly UiNode[]) {
+  const display=tree.filter(n=>n.package === "com.nalandaps.erp" && n.password !== "true" && n.class !== "android.widget.EditText");
+  return {
+    noticeElementObserved: display.some(n=>n["resource-id"] === "native-app-notice"),
+    exactKnownNotices: Object.entries(draftNotices).filter(([,label])=>display.some(n=>n.text === label || n["content-desc"] === label)).map(([key])=>key),
+    absenceMeans: "NOT_OBSERVED_NOT_PROOF_OF_NOT_RENDERED" as const,
+  };
+}
+export function androidDraftSaveReport(tree: readonly UiNode[]) {
+  const unknown={status:"UNAVAILABLE",handler:"UNKNOWN",outcome:"UNKNOWN",entered:0,outcomes:0} as {status:string;handler:string;outcome:string;entered:number;outcomes:number};
+  const label="Opt-in diagnostic report (contains no draft payload)";
+  const candidates=tree.filter(n=>n.package === "com.nalandaps.erp" && n.class === "android.widget.EditText" && n.password === "false" && (n["resource-id"] === "native-redacted-diagnostics" || n.hint === label || n["content-desc"] === label));
+  if(candidates.length !== 1) return unknown;
+  const raw=candidates[0].text;
+  if(typeof raw !== "string" || raw.length === 0 || raw.length > 65536) return unknown;
+  try {
+    const report=JSON.parse(raw);
+    if(report?.schemaVersion !== 1 || !Array.isArray(report.safeEvents) || report.safeEvents.length > 500) return {...unknown,status:"SCHEMA_REFUSED"};
+    const observed: string[]=[];
+    for(const row of report.safeEvents) {
+      if(!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).length !== 2 || !Object.hasOwn(row,"occurredAtEpoch") || !Object.hasOwn(row,"safeErrorCode") || !Number.isSafeInteger(row.occurredAtEpoch) || row.occurredAtEpoch < 0 || typeof row.safeErrorCode !== "string") return {...unknown,status:"SCHEMA_REFUSED"};
+      if(row.safeErrorCode.startsWith("DRAFT_SAVE_")) {
+        if(!(draftSaveEvents as readonly string[]).includes(row.safeErrorCode)) return {...unknown,status:"SCHEMA_REFUSED"};
+        observed.push(row.safeErrorCode);
+      }
+    }
+    const entered=observed.filter(code=>code === "DRAFT_SAVE_ENTERED").length,outcomes=observed.length-entered;
+    // Existing Rust export orders by descending insertion sequence, not timestamp.
+    if(observed.length === 2 && entered === 1 && outcomes === 1 && observed[1] === "DRAFT_SAVE_ENTERED") return {status:"COMPLETE",handler:"OBSERVED",outcome:observed[0],entered,outcomes};
+    if(observed.length === 1 && entered === 1) return {status:"INCOMPLETE",handler:"OBSERVED",outcome:"UNKNOWN",entered,outcomes};
+    if(observed.length === 0) return {...unknown,status:"AVAILABLE_NO_EVENTS",handler:"NOT_OBSERVED"};
+    return {...unknown,status:"AMBIGUOUS",entered,outcomes};
+  } catch { return {...unknown,status:"SCHEMA_REFUSED"}; }
+}
+
 export function androidState(tree: readonly UiNode[]) {
   const own = tree.filter(n => n.package === "com.nalandaps.erp");
   // Input text/content descriptions can contain credentials, even if they resemble a known label.
@@ -126,7 +172,7 @@ export function androidState(tree: readonly UiNode[]) {
   const queueCount = androidQueueCount(tree);
   const states = Object.fromEntries(Object.entries(stateLabels).map(([key, label]) => [key, key === "EMPTY_QUEUE" ? queueCount === "ZERO" : display.some(n => n.text?.includes(label) || n["content-desc"]?.includes(label))]));
   const appUi={nodes:bound(own.length),webViews:bound(own.filter(n=>n.class==="android.webkit.WebView").length),editableFields:bound(own.filter(n=>n.class==="android.widget.EditText").length),focusedEditableFields:bound(own.filter(n=>n.class==="android.widget.EditText"&&n.focused==="true").length)};
-  return {controls, states, appUi, queueCount, inputMatches:androidInputMatches(tree), inputChannels:androidInputChannels(tree), unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
+  return {controls, states, appUi, queueCount, draftSaveNotice:androidDraftNotice(tree), inputMatches:androidInputMatches(tree), inputChannels:androidInputChannels(tree), unlockView:androidUnlockView(display), passwordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true").length), focusedPasswordFields: bound(own.filter(n => n.class === "android.widget.EditText" && n.password === "true" && n.focused === "true").length), network: states.ONLINE && !states.OFFLINE ? "ONLINE" : states.OFFLINE && !states.ONLINE ? "OFFLINE" : "UNKNOWN"};
 }
 
 const processCauses = new Set(["CHILD_STARTUP_FAILED", "CHILD_GROUP_UNRECONCILED", "CHILD_TIMEOUT", "CHILD_CANCELLED", "CHILD_OUTPUT_LIMIT", "CHILD_EXIT_FAILED", "PRIVATE_RETENTION_FAILED"]);
