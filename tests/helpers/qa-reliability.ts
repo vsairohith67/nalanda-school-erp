@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { checkedDirectory } from "./service-trace";
+import { validateOperationsChildObservation, type OperationsChildObservation } from "../../scripts/portable/operations-child-observation";
 
 export const qaPhases = ["fixture-create", "settings-validate", "provenance-check", "filesystem-check", "output-create", "compose-version", "compose-config", "compose-parse", "boundary-validate", "manifests-write", "commands-write", "preparation-write", "operator-dry-run", "outputs-equivalent", "occupied-output-refusal", "artifact-refusal", "cancellation", "fixture-settlement", "finalize", "custody-parent-launch", "wrapper-start", "module-initialize", "process-metadata", "helper-entry", "helper-exit", "parent-finalize", "report-user-create", "report-role-create", "report-session-create", "report-grant-create", "report-authorization", "report-expected-refusal", "compose-spawn", "compose-first-stdout", "compose-first-stderr", "compose-exit", "compose-close", "report-body-settlement"] as const;
 export type QaPhase = typeof qaPhases[number];
@@ -17,7 +18,7 @@ export type QaStatus = "PASS" | "FAIL" | "UNKNOWN";
 export const qaSignals = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGIOT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPOLL", "SIGPWR", "SIGSYS", "SIGBREAK", "SIGLOST", "SIGUNUSED"] as const;
 export function projectQaSignal(value: string | null | undefined): typeof qaSignals[number] | "UNKNOWN" | null { return value == null ? null : (qaSignals as readonly string[]).includes(value) ? value as typeof qaSignals[number] : "UNKNOWN"; }
 export type QaOwner = { contract: "NALANDA_QA_RELIABILITY_V1"; source: string; run: string; attempt: string; job: string; provider: string; node: string; image: string; runner: string };
-export type QaProcess = { exit: number | null; signal: typeof qaSignals[number] | "UNKNOWN" | null; errorCategory: "NONE" | "STARTUP" | "NONZERO_EXIT" | "TIMEOUT" | "CANCELLED" | "OUTPUT_LIMIT" | "IO" | "UNKNOWN"; durationMs: number; closed: boolean | null; settled: QaStatus };
+export type QaProcess = { exit: number | null; signal: typeof qaSignals[number] | "UNKNOWN" | null; errorCategory: "NONE" | "STARTUP" | "NONZERO_EXIT" | "TIMEOUT" | "CANCELLED" | "OUTPUT_LIMIT" | "IO" | "UNKNOWN"; durationMs: number; closed: boolean | null; settled: QaStatus; child?: OperationsChildObservation };
 export type QaEvent = { seq: number; elapsedMs: number; kind: "START" | "END" | "RESULT" | "BIND"; phase: QaPhase | null; span: number; attempt: number; status: QaStatus | null; durationMs: number | null; process: QaProcess | null; digests: { helperSha256: string; wrapperSha256: string } | null };
 const fail = () => { throw Error("QA_RELIABILITY_SCHEMA_INVALID"); };
 function exact(v: any, keys: readonly string[]) { if (!v || typeof v !== "object" || Array.isArray(v) || Object.keys(v).sort().join() !== [...keys].sort().join()) fail(); }
@@ -42,7 +43,8 @@ export function validateQaEvent(v: unknown): asserts v is QaEvent {
   if (!["START", "END", "RESULT", "BIND"].includes(x.kind) || (x.phase !== null && !qaPhases.includes(x.phase)) || (x.status !== null && !["PASS", "FAIL", "UNKNOWN"].includes(x.status))) fail();
   if (x.durationMs !== null) duration(x.durationMs);
   if (x.process !== null) {
-    exact(x.process, ["exit", "signal", "errorCategory", "durationMs", "closed", "settled"]);
+    exact(x.process, ["exit", "signal", "errorCategory", "durationMs", "closed", "settled", ...(Object.prototype.hasOwnProperty.call(x.process, "child") ? ["child"] : [])]);
+    if (Object.prototype.hasOwnProperty.call(x.process, "child")) validateOperationsChildObservation(x.process.child);
     if (x.process.exit !== null && (!Number.isSafeInteger(x.process.exit) || Math.abs(x.process.exit) > 2 ** 32)) fail();
     if (!(x.process.signal === null || x.process.signal === "UNKNOWN" || (qaSignals as readonly string[]).includes(x.process.signal)) || !["NONE", "STARTUP", "NONZERO_EXIT", "TIMEOUT", "CANCELLED", "OUTPUT_LIMIT", "IO", "UNKNOWN"].includes(x.process.errorCategory) || ![null, true, false].includes(x.process.closed) || !["PASS", "FAIL", "UNKNOWN"].includes(x.process.settled)) fail();
     duration(x.process.durationMs);

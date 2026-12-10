@@ -8585,6 +8585,31 @@
       "reconciliation": "ADMITTED_COMMITTED_SOURCE"
     },
     {
+      "path": "scripts/portable/operations-child-observation.ts",
+      "baseSha256": null,
+      "historicalSha256": null,
+      "sources": [
+        {
+          "head": "5bf70e4c4be07b706224debe01a27c54fd0af096",
+          "sha256": null
+        },
+        {
+          "head": "67c504be6230f763663cf19faf50d9bc46dc6902",
+          "sha256": null
+        },
+        {
+          "head": "d784262ccc78ae431a72a3934ced45198e4bfb4c",
+          "sha256": null
+        },
+        {
+          "head": "05e6b5c6021d57f6081f2df692a8d29dd9e784f9",
+          "sha256": null
+        }
+      ],
+      "currentSha256": "37593b5f75c2c8e0b18e70d91b9b469332e722eeecd9f2c927efe5281bd1fec3",
+      "reconciliation": "RECOVERY_RECONCILIATION_REQUIRES_INDEPENDENT_REVIEW"
+    },
+    {
       "path": "scripts/portable/operations-preparation-process.ts",
       "baseSha256": null,
       "historicalSha256": null,
@@ -8606,7 +8631,7 @@
           "sha256": null
         }
       ],
-      "currentSha256": "97982946c8f799b0f14d4a0162c37dc3528e7345ecbc9fb1bdf35d3c83c146ba",
+      "currentSha256": "b0fedab5ba901a6651cccf19929859e4f3f20ef0418094ed4180c38cf5d955af",
       "reconciliation": "RECOVERY_RECONCILIATION_REQUIRES_INDEPENDENT_REVIEW"
     },
     {

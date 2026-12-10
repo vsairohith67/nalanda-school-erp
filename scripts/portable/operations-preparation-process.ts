@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
+import { projectOperationsChildObservation, projectOperationsStartupCode, type OperationsChildObservation } from "./operations-child-observation";
 
 export type OperationsProcessCategory = "NONE" | "STARTUP" | "NONZERO_EXIT" | "TIMEOUT" | "CANCELLED" | "OUTPUT_LIMIT" | "IO" | "UNKNOWN";
 export type OperationsProcessEvent = { stage: "spawn" | "first-stdout" | "first-stderr" | "exit" | "close"; pid: number | null };
@@ -10,6 +11,7 @@ export type OperationsProcessObservation = {
   closed: boolean;
   settled: "PASS" | "FAIL" | "UNKNOWN";
   durationMs: number;
+  child?: OperationsChildObservation;
 };
 export class OperationsProcessError extends Error {
   constructor(readonly observation: OperationsProcessObservation) {
@@ -40,6 +42,8 @@ export async function operationsPreparationProcess(executable: string, argv: str
     let category: OperationsProcessCategory = "NONE", closed = false, completed = false;
     let actualExit: number | null = null, actualSignal: NodeJS.Signals | null = null;
     let stdoutSize = 0, stderrSize = 0;
+    let startupCode: OperationsChildObservation["startupCode"] = null;
+    const streams = { stdoutEndObserved: false, stderrEndObserved: false, stdoutCloseObserved: false, stderrCloseObserved: false };
     const stdout: Buffer[] = [];
     let escalation: NodeJS.Timeout | undefined, settlement: NodeJS.Timeout | undefined;
     const finish = () => {
@@ -62,7 +66,8 @@ export async function operationsPreparationProcess(executable: string, argv: str
           catch (error) { settled = (error as NodeJS.ErrnoException).code === "ESRCH" ? "PASS" : "UNKNOWN"; }
         }
       }
-      const observation: OperationsProcessObservation = { exit: actualExit, signal: actualSignal, errorCategory: category, closed, settled, durationMs: Math.max(0, performance.now() - started) };
+      const observation: OperationsProcessObservation = { exit: actualExit, signal: actualSignal, errorCategory: category, closed, settled, durationMs: Math.max(0, performance.now() - started),
+        child: projectOperationsChildObservation({ executable, argv, startupCode, streamLimitBytes: options.maxBuffer, stdoutBytes: stdoutSize, stderrBytes: stderrSize, ...streams }) };
       if (category === "NONE" && actualExit === 0 && settled === "PASS") resolve({ stdout: Buffer.concat(stdout).toString("utf8"), observation });
       else reject(new OperationsProcessError(observation));
     };
@@ -114,10 +119,14 @@ export async function operationsPreparationProcess(executable: string, argv: str
       stderrSize += bytes.length;
       if (stderrSize > options.maxBuffer) terminate("OUTPUT_LIMIT");
     });
+    child.stdout.once("end", () => { streams.stdoutEndObserved = true; });
+    child.stderr.once("end", () => { streams.stderrEndObserved = true; });
+    child.stdout.once("close", () => { streams.stdoutCloseObserved = true; });
+    child.stderr.once("close", () => { streams.stderrCloseObserved = true; });
     child.stdout.on("error", () => terminate("IO"));
     child.stderr.on("error", () => terminate("IO"));
-    child.on("error", () => {
-      if (!child.pid) category = "STARTUP";
+    child.on("error", error => {
+      if (!child.pid) { startupCode = projectOperationsStartupCode(error); category = "STARTUP"; }
       else terminate("IO");
     });
     child.on("exit", (code, signal) => { actualExit = code; actualSignal = signal; notify("exit"); });

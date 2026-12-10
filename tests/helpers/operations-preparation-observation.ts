@@ -1,13 +1,14 @@
 import type { TestContext } from "vitest";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
+import { copyOperationsChildObservation } from "../../scripts/portable/operations-child-observation";
 import { performance } from "node:perf_hooks";
 import type { PreparationExecution, PreparationObserver } from "../../scripts/portable/prepare-operations";
 import { OperationsProcessError, OperationsProcessOwner, type OperationsProcessObservation } from "../../scripts/portable/operations-preparation-process";
 import { configuredQaTrace, projectQaSignal, type QaCase, type QaPhase, type QaProcess, type QaStatus, type QaTrace } from "./qa-reliability";
 
-function publicProcess(value: OperationsProcessObservation): QaProcess {
-  return { exit: value.exit, signal: projectQaSignal(value.signal), errorCategory: value.errorCategory, durationMs: value.durationMs, closed: value.closed, settled: value.settled };
+export function publicProcess(value: OperationsProcessObservation): QaProcess {
+  return { exit: value.exit, signal: projectQaSignal(value.signal), errorCategory: value.errorCategory, durationMs: value.durationMs, closed: value.closed, settled: value.settled, ...(value.child === undefined ? {} : { child: copyOperationsChildObservation(value.child) }) };
 }
 
 // A changed integration-harness contract, not an operator/product response SLA.
