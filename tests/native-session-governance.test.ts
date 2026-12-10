@@ -293,39 +293,43 @@ it("revokes only the selected real session, preserves controls, first audit/reas
   const fresh = await native(owner, target); expect(fresh.tokens.sessionId).not.toBe(target.tokens.sessionId); await access(fresh); expect((await db.nativeSession.findUniqueOrThrow({ where: { id: first.id } })).revokedAt).toEqual(first.revokedAt);
   const publicText = JSON.stringify(audit.map(e => JSON.parse(e.detailsJson!))); for (const secret of [target.tokens.accessToken, target.tokens.refreshToken, rotated.accessToken, admin.web.cookieValue]) expect(publicText.includes(secret)).toBe(false);
 });
-it("reauthorizes absent/inactive/wrong selected role/explicit deny even on retries", async () => {
-  // Independent last-admin safety precondition. No earlier test is required,
-  // and the tested actor gets no additional grants or role changes.
-  const controlAdmin = await db.user.create({ data: { username: `synthetic-control-${randomUUID()}`, name: "SYNTHETIC independent safety admin", role: "SUPER_ADMIN", passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", isActive: true, lifecycleStatus: "ACTIVE" } });
-  const controlRole = await db.userRoleAssignment.create({ data: { userId: controlAdmin.id, role: "SUPER_ADMIN", status: "ACTIVE", validFrom: new Date(Date.now() - 60_000), reason: "SYNTHETIC last-admin safety precondition", activeKey: `${controlAdmin.id}:SUPER_ADMIN` } });
-  expect(controlAdmin.isActive && controlAdmin.lifecycleStatus === "ACTIVE").toBe(true);
-  expect(controlRole.status).toBe("ACTIVE"); expect(controlRole.validFrom.getTime()).toBeLessThanOrEqual(Date.now());
-  const token = await grant(admin, target.tokens.sessionId);
-  const body = { stepUpToken: token, reason: "SYNTHETIC denial control" };
-  await expect(revokeGovernedNativeSession(db, undefined, target.tokens.sessionId, body)).rejects.toThrow("AUTHENTICATION_REQUIRED");
-  await db.user.update({ where: { id: admin.u.id }, data: { isActive: false } }); await expect(revoke(admin, target, token)).rejects.toThrow("AUTHENTICATION_REQUIRED"); await db.user.update({ where: { id: admin.u.id }, data: { isActive: true } });
-  await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "ACCOUNTANT" } }); await expect(revoke(admin, target, token)).rejects.toThrow("GOVERNANCE_DENIED"); await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { role: "SUPER_ADMIN" } });
-  const denyStartsAt = new Date();
-  const deny = await db.userPermissionOverride.create({ data: { userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY", validFrom: denyStartsAt, reason: "SYNTHETIC explicit deny", createdByUserId: admin.u.id } });
-  trace.emit("OVERRIDE", "fixture", 0, 0, null, trace.override(deny));
-  // Immediate denial uses the application clock, as the production writers do.
-  // Prove eligibility without backdating or relaxing the authorization filter.
-  const denyCutoff = new Date();
-  const eligibleDeny = await db.userPermissionOverride.findMany({ where: {
-    id: deny.id, userId: admin.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY",
-    status: "ACTIVE", revokedAt: null, validFrom: { lte: denyCutoff },
-    OR: [{ validUntil: null }, { validUntil: { gt: denyCutoff } }]
-  }, select: { id: true } });
-  const denyStorage = postgres ? "postgresql" : (await db.$queryRaw<Array<{ storage: string }>>`SELECT typeof("validFrom") AS storage FROM "UserPermissionOverride" WHERE "id" = ${deny.id}`)[0]?.storage ?? "missing";
-  expect(["postgresql", "integer", "real", "text", "blob", "null", "missing"]).toContain(denyStorage);
-  expect({ eligibleCount: eligibleDeny.length, validFromNotFuture: deny.validFrom.getTime() <= denyCutoff.getTime(), storage: denyStorage }, "ACTIVE_DENY_PRECONDITION").toMatchObject({ eligibleCount: 1, validFromNotFuture: true });
-  await expect(revoke(admin, target, token)).rejects.toThrow("GOVERNANCE_DENIED"); expect(await events(target.tokens.sessionId)).toHaveLength(0); await access(target);
-  await db.userPermissionOverride.update({ where: { id: deny.id }, data: { status: "REVOKED", revokedAt: new Date() } }); await revoke(admin, target, token);
-  await db.userRoleAssignment.update({ where: { id: admin.assignment.id }, data: { status: "REVOKED", endedAt: new Date(), activeKey: null } }); await expect(revoke(admin, target, token)).rejects.toThrow("AUTHENTICATION_REQUIRED"); expect(await events(target.tokens.sessionId)).toHaveLength(1);
-  expect((await db.userRoleAssignment.findUniqueOrThrow({ where: { id: controlRole.id } })).status).toBe("ACTIVE");
-  expect((await db.user.findUniqueOrThrow({ where: { id: controlAdmin.id } })).isActive).toBe(true);
-  // Control history is retained until this file's owned DB teardown. Never
-  // resurrect the tested actor or bypass the last-admin trigger for cleanup.
+it("reauthorizes absent/inactive/wrong selected role/explicit deny even on retries", context => {
+  // Capture this case's fixtures before awaiting; retain ownership through abort.
+  const actor = admin, selectedTarget = target, task = context.task;
+  return fixtureLifetime.run(context, async scope => {
+    // Independent last-admin safety precondition. No earlier test is required,
+    // and the tested actor gets no additional grants or role changes.
+    const controlAdmin = await scope.step(() => db.user.create({ data: { username: `synthetic-control-${randomUUID()}`, name: "SYNTHETIC independent safety admin", role: "SUPER_ADMIN", passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", isActive: true, lifecycleStatus: "ACTIVE" } }));
+    const controlRole = await scope.step(() => db.userRoleAssignment.create({ data: { userId: controlAdmin.id, role: "SUPER_ADMIN", status: "ACTIVE", validFrom: new Date(Date.now() - 60_000), reason: "SYNTHETIC last-admin safety precondition", activeKey: `${controlAdmin.id}:SUPER_ADMIN` } }));
+    expect(controlAdmin.isActive && controlAdmin.lifecycleStatus === "ACTIVE").toBe(true);
+    expect(controlRole.status).toBe("ACTIVE"); expect(controlRole.validFrom.getTime()).toBeLessThanOrEqual(Date.now());
+    const token = await grant(actor, selectedTarget.tokens.sessionId, undefined, undefined, scope);
+    const body = { stepUpToken: token, reason: "SYNTHETIC denial control" };
+    await expect(scope.step(() => revokeGovernedNativeSession(db, undefined, selectedTarget.tokens.sessionId, body))).rejects.toThrow("AUTHENTICATION_REQUIRED");
+    await scope.step(() => db.user.update({ where: { id: actor.u.id }, data: { isActive: false } })); await expect(revoke(actor, selectedTarget, token, scope)).rejects.toThrow("AUTHENTICATION_REQUIRED"); await scope.step(() => db.user.update({ where: { id: actor.u.id }, data: { isActive: true } }));
+    await scope.step(() => db.userRoleAssignment.update({ where: { id: actor.assignment.id }, data: { role: "ACCOUNTANT" } })); await expect(revoke(actor, selectedTarget, token, scope)).rejects.toThrow("GOVERNANCE_DENIED"); await scope.step(() => db.userRoleAssignment.update({ where: { id: actor.assignment.id }, data: { role: "SUPER_ADMIN" } }));
+    const denyStartsAt = new Date();
+    const deny = await scope.step(() => db.userPermissionOverride.create({ data: { userId: actor.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY", validFrom: denyStartsAt, reason: "SYNTHETIC explicit deny", createdByUserId: actor.u.id } }));
+    trace.emit("OVERRIDE", "fixture", 0, 0, null, trace.override(deny));
+    // Immediate denial uses the application clock, as the production writers do.
+    // Prove eligibility without backdating or relaxing the authorization filter.
+    const denyCutoff = new Date();
+    const eligibleDeny = await scope.step(() => db.userPermissionOverride.findMany({ where: {
+      id: deny.id, userId: actor.u.id, permission: "MANAGE_OFFLINE_SYNC_DEVICES", effect: "DENY",
+      status: "ACTIVE", revokedAt: null, validFrom: { lte: denyCutoff },
+      OR: [{ validUntil: null }, { validUntil: { gt: denyCutoff } }]
+    }, select: { id: true } }));
+    const denyStorage = postgres ? "postgresql" : (await scope.step(() => db.$queryRaw<Array<{ storage: string }>>`SELECT typeof("validFrom") AS storage FROM "UserPermissionOverride" WHERE "id" = ${deny.id}`))[0]?.storage ?? "missing";
+    expect(["postgresql", "integer", "real", "text", "blob", "null", "missing"]).toContain(denyStorage);
+    expect({ eligibleCount: eligibleDeny.length, validFromNotFuture: deny.validFrom.getTime() <= denyCutoff.getTime(), storage: denyStorage }, "ACTIVE_DENY_PRECONDITION").toMatchObject({ eligibleCount: 1, validFromNotFuture: true });
+    await expect(revoke(actor, selectedTarget, token, scope)).rejects.toThrow("GOVERNANCE_DENIED"); expect(await events(selectedTarget.tokens.sessionId, scope)).toHaveLength(0); await access(selectedTarget, undefined, scope);
+    await scope.step(() => db.userPermissionOverride.update({ where: { id: deny.id }, data: { status: "REVOKED", revokedAt: new Date() } })); await revoke(actor, selectedTarget, token, scope);
+    await scope.step(() => db.userRoleAssignment.update({ where: { id: actor.assignment.id }, data: { status: "REVOKED", endedAt: new Date(), activeKey: null } })); await expect(revoke(actor, selectedTarget, token, scope)).rejects.toThrow("AUTHENTICATION_REQUIRED"); expect(await events(selectedTarget.tokens.sessionId, scope)).toHaveLength(1);
+    expect((await scope.step(() => db.userRoleAssignment.findUniqueOrThrow({ where: { id: controlRole.id } }))).status).toBe("ACTIVE");
+    expect((await scope.step(() => db.user.findUniqueOrThrow({ where: { id: controlAdmin.id } }))).isActive).toBe(true);
+    // Control history is retained until this file's owned DB teardown. Never
+    // resurrect the tested actor or bypass the last-admin trigger for cleanup.
+  }, () => finishCase(task));
 });
 it("normal IAM refuses individual override of the reserved native permission without invalidating sessions", async () => {
   const governor = await user(), password = `Synthetic-${randomUUID()}-A1!`;
