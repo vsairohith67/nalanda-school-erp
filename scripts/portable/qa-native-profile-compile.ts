@@ -19,8 +19,9 @@ try {
  execFileSync("C:/Program Files/Git/usr/bin/openssl.exe",["req","-x509","-newkey","rsa:2048","-nodes","-keyout",path.join(directory,"tls-fixture.key"),"-out",caFile,"-days","1","-subj","/CN=Nalanda compile fixture","-addext","basicConstraints=critical,CA:TRUE"],{stdio:"pipe",timeout:20000});
  const caPem=readFileSync(caFile,"utf8"),pair=generateKeyPairSync("ed25519");
  const trust:SyntheticBuildTrust={contract:"NALANDA_SYNTHETIC_BUILD_V1",source:"a".repeat(40),runId:"123",attempt:"1",buildId:"b".repeat(64),publicKey:pair.publicKey.export({type:"spki",format:"pem"}).toString()};
- const p:NativeQaProfile={contract:"NALANDA_NATIVE_QA_PROFILE_V1",source:trust.source,runId:trust.runId,attempt:trust.attempt,buildId:trust.buildId,nativeBuildId:"c".repeat(64),databaseSha256:"d".repeat(64),origin:NATIVE_QA_ORIGIN,environment:"synthetic-staging",phase:"windows-auth",appId:"com.nalandaps.erp",architecture:"x64",issuedAt:Date.now(),expiresAt:Date.now()+3600000,caPem,caSha256:hash(new X509Certificate(caPem).raw),paths:[...NATIVE_QA_PATHS]};
- const profile=JSON.stringify(signNativeQaProfile(p,trust,pair.privateKey)),trustBytes=JSON.stringify(trust);
+ const issuedAt=Date.now();
+ const p:NativeQaProfile={contract:"NALANDA_NATIVE_QA_PROFILE_V1",source:trust.source,runId:trust.runId,attempt:trust.attempt,buildId:trust.buildId,nativeBuildId:"c".repeat(64),databaseSha256:"d".repeat(64),origin:NATIVE_QA_ORIGIN,environment:"synthetic-staging",phase:"windows-auth",appId:"com.nalandaps.erp",architecture:"x64",issuedAt,expiresAt:issuedAt+3600000,caPem,caSha256:hash(new X509Certificate(caPem).raw),paths:[...NATIVE_QA_PATHS]};
+ const profile=JSON.stringify(signNativeQaProfile(p,trust,pair.privateKey,issuedAt)),trustBytes=JSON.stringify(trust);
  const publicInputs=path.join(directory,"public-inputs");mkdirSync(publicInputs);
  writeFileSync(path.join(publicInputs,"profile.json"),profile,{flag:"wx"});writeFileSync(path.join(publicInputs,"trust.json"),trustBytes,{flag:"wx"});
  const env={...process.env,NALANDA_NATIVE_PROFILE:"SYNTHETIC_QA",NALANDA_QA_INPUT_DIRECTORY:publicInputs,NALANDA_QA_PROFILE_SHA256:hash(profile),NALANDA_QA_TRUST_SHA256:hash(trustBytes)};

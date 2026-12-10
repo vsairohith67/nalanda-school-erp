@@ -20,6 +20,12 @@ beforeAll(()=>{
 },30000);
 afterAll(()=>{if(directory){expect(path.basename(directory).startsWith("nalanda-qa-profile-contract-")).toBe(true);rmSync(directory,{recursive:true});}});
 const envelope=(value:unknown)=>{const b=Buffer.from(JSON.stringify(value));return {payload:b.toString("base64url"),signature:sign(null,b,pair.privateKey).toString("base64url")};};
+it("accepts the exact one-hour compile profile lifetime and rejects a one-millisecond overflow",()=>{
+ const issuedAt=Date.now(),profile={...p,issuedAt,expiresAt:issuedAt+3600000};
+ const exact=signNativeQaProfile(profile,trust,pair.privateKey,issuedAt);
+ expect(validateNativeQaProfile(trust,exact,issuedAt)).toEqual(profile);
+ expect(()=>signNativeQaProfile({...profile,expiresAt:profile.expiresAt+1},trust,pair.privateKey,issuedAt)).toThrow("NATIVE_QA_PROFILE_REJECTED");
+});
 it("verifies real Ed25519 public profile and rejects production/missing trust",()=>{
  const e=signNativeQaProfile(p,trust,pair.privateKey);expect(validateNativeQaProfile(trust,e)).toEqual(p);
  expect(()=>validateNativeQaProfile(null,e)).toThrow("NATIVE_QA_PROFILE_REJECTED");
