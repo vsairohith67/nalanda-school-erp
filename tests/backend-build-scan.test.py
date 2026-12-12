@@ -74,6 +74,44 @@ class QualificationTests(unittest.TestCase):
         s={'spdxVersion':'SPDX-2.3','packages':[{'name':'node'}]}
         m={k:{'version':v,'databaseUpdatedAt':now,'databaseSha256':'2'*64,'ignoreUnfixed':False,'severityThreshold':'HIGH'} for k,v in [('trivy','0.70.0'),('grype','0.110.0')]}
         return t,g,s,digest,{'trivy':0,'grype':0},m
+    def test_withheld_counts_preserve_order_and_refusal(self):
+        trivy,grype,sbom,subject,exits,metadata=self.fixtures()
+        trivy['Results'][0]['Vulnerabilities']=[
+            dict(PkgName='published',InstalledVersion='1',Severity='HIGH'),
+            dict(PkgName='published',InstalledVersion='2',Severity='CRITICAL')]
+        trivy['Results'].append(dict(Class='lang-pkgs',Target='private-target',Vulnerabilities=[
+            dict(PkgName='private-package',InstalledVersion='1',Severity='LOW'),
+            dict(PkgName='private-package',InstalledVersion='1',Severity='UNKNOWN')]))
+        grype['matches']=[dict(vulnerability={'severity':'High'}, artifact={'type':'npm','name':'private-js','version':'2'})]
+        grype['ignoredMatches']=[dict(vulnerability={'severity':'Unknown'},artifact={'type':'private-other','name':'private-p','version':'3'})]
+        args=trivy,grype,sbom,subject,dict(trivy=1,grype=2),metadata
+        original=q.scanner_policy(*args)
+        categories=[]
+        rows=q.scanner_policy(*args,categories=categories)
+        self.assertEqual(rows,original)
+        self.assertEqual(len(rows),5)
+        result=q.withheld_counts(rows,categories,{'published':'1'})
+        self.assertEqual(result,{'trivy':{'os':1,'language':1,'other':0},'grype':{'os':0,'language':1,'other':1}})
+        self.assertNotIn('private',json.dumps(result))
+        summary={};q.finish_input_inspection(summary,rows)
+        self.assertEqual(summary['result'],'BACKEND_BUILD_SCAN_FINDINGS_CONFIRMED_BLOCKED')
+
+    def test_withheld_counts_do_not_merge_duplicate_matches(self):
+        row=('grype','hidden','private','3','HIGH')
+        result=q.withheld_counts([row,row],['os','os'],{})
+        self.assertEqual(result['grype']['os'],2)
+
+    def test_withheld_counts_reject_unknown_fields_and_length_mismatch(self):
+        row=('trivy','hidden','private','3','UNKNOWN')
+        for classes in [[],['os','os'],['private']]:
+            with self.assertRaises(ValueError):
+                q.withheld_counts([row],classes,{})
+
+    def test_withheld_counts_clean_report_has_no_findings(self):
+        categories=[]
+        self.assertEqual(q.scanner_policy(*self.fixtures(),categories=categories),[])
+        self.assertEqual(sum(sum(x.values()) for x in q.withheld_counts([],categories,{}).values()),0)
+
     def test_subject_substitution(self):
         t,g,s,d,e,m=self.fixtures();t['Metadata']['ImageID']='sha256:'+'3'*64
         with self.assertRaisesRegex(ValueError,'TRIVY_SUBJECT'):q.scanner_policy(t,g,s,d,e,m)
@@ -578,17 +616,17 @@ class NativeArchitectureRegistrationTests(unittest.TestCase):
 
 class AlpineEventTests(unittest.TestCase):
     source = 'a' * 40
-    parent = '8ee74aa792235b141bb9d550697d8da68cf3327b'
+    parent = '8acd1a959dc4cc27a82566f465858d3d7c03d680'
     repository = 'vsairohith67/nalanda-school-erp'
-    start = '2026-12-12T14:48:56Z'
-    end = '2026-12-13T14:40:00Z'
+    start = '2026-12-12T15:45:09Z'
+    end = '2026-12-13T15:40:00Z'
 
     @staticmethod
     def utc(value):
         from datetime import datetime
         return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
-    def event(self, updated='2026-12-12T15:00:00Z'):
+    def event(self, updated='2026-12-12T16:00:00Z'):
         return {
             'action': 'synchronize', 'number': 28, 'before': self.parent, 'after': self.source,
             'pull_request': {
@@ -600,7 +638,7 @@ class AlpineEventTests(unittest.TestCase):
         }
 
     def setUp(self):
-        self.now = self.utc('2026-12-12T15:00:10Z')
+        self.now = self.utc('2026-12-12T16:00:10Z')
 
     def test_exact_synchronize_is_accepted(self):
         self.assertIsNone(q.check_alpine_event(self.event(), self.source, self.parent, self.now))
@@ -638,18 +676,18 @@ class AlpineEventTests(unittest.TestCase):
                 q.check_alpine_event(self.event(), self.source, parent, self.now)
 
     def test_start_inclusive_and_last_second_accepted(self):
-        for when in (self.start, '2026-12-13T14:39:59Z'):
+        for when in (self.start, '2026-12-13T15:39:59Z'):
             with self.subTest(when=when):
                 self.assertIsNone(q.check_alpine_event(self.event(when), self.source,
                                                        self.parent, self.utc(when)))
 
     def test_event_time_outside_window_refused_with_current_clock_in_window(self):
-        for when in ('2026-12-12T14:48:55Z', self.end, '2026-12-13T14:40:01Z'):
+        for when in ('2026-12-12T15:45:08Z', self.end, '2026-12-13T15:40:01Z'):
             with self.subTest(when=when), self.assertRaises(ValueError):
                 q.check_alpine_event(self.event(when), self.source, self.parent, self.now)
 
     def test_current_clock_outside_window_refused_with_event_in_window(self):
-        for when in ('2026-12-12T14:48:55Z', self.end, '2026-12-13T14:40:01Z'):
+        for when in ('2026-12-12T15:45:08Z', self.end, '2026-12-13T15:40:01Z'):
             with self.subTest(when=when), self.assertRaises(ValueError):
                 q.check_alpine_event(self.event(), self.source, self.parent, self.utc(when))
 
@@ -697,7 +735,7 @@ class AlpineMetadataTests(unittest.TestCase):
     def test_dispatch_and_retry_stop_before_acquisition(self):
         for name, value in [('GITHUB_EVENT_NAME','workflow_dispatch'),('GITHUB_RUN_ATTEMPT','2'),
                             ('GITHUB_WORKFLOW_REF','other'),('BASE_CANDIDATE_ID','other')]:
-            env = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_RUN_ATTEMPT='1', BASE_CANDIDATE_ID='official-node-alpine324',
+            env = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_RUN_ATTEMPT='1', BASE_CANDIDATE_ID='official-node-alpine325',
                        GITHUB_WORKFLOW_REF='vsairohith67/nalanda-school-erp/.github/workflows/portable-staging-foundation.yml@refs/pull/28/merge')
             env[name] = value
             with patch.dict(q.os.environ, env, clear=True), patch.object(q.subprocess,'check_output') as git, self.assertRaises(ValueError):
@@ -706,16 +744,242 @@ class AlpineMetadataTests(unittest.TestCase):
 
     def test_separate_command_never_falls_back_to_product(self):
         with patch.object(q,'inspect_runtime_base',return_value=1) as inspect, patch.object(q,'run') as product:
-            self.assertEqual(q.main(['--assess-node-24-24']), 1)
+            self.assertEqual(q.main(['--assess-alpine-325']), 1)
             inspect.assert_called_once_with(replacement=True)
             product.assert_not_called()
 
     def test_assessment_requires_identified_first_event(self):
         workflow=Path('.github/workflows/portable-staging-foundation.yml').read_text()
-        self.assertEqual(workflow.count('python3 scripts/portable/backend-build-scan.py --assess-node-24-24'),1)
+        self.assertEqual(workflow.count('python3 scripts/portable/backend-build-scan.py --assess-alpine-325'),1)
         self.assertIn("github.event.before == '"+q.ALPINE_PARENT+"'",workflow)
         self.assertIn("github.run_attempt == '1'",workflow)
         self.assertIn('if: ' + '$' + '{{ false }}',workflow)
+
+
+class AlpineOriginTests(unittest.TestCase):
+    npm = '/usr/local/lib/node_modules/npm'
+    yarn = '/opt/yarn-v1.22.22'
+
+    def trivy(self, target, **match):
+        return q.finding_origin('trivy', {'Class':'lang-pkgs', 'Target':target}, match)
+
+    def grype(self, *locations):
+        return q.finding_origin('grype', {}, {'artifact':{'locations':list(locations)}})
+
+    def test_image_paths_and_exact_roots(self):
+        for root, group in [(self.npm,'npm_bundle'),(self.yarn,'yarn_bundle')]:
+            for path in [root, root.lstrip('/') + '/node_modules/@scope/pkg/package.json']:
+                with self.subTest(path=path):
+                    self.assertEqual(self.trivy(path), group)
+                    self.assertEqual(self.trivy('Node.js', PkgPath=path), group)
+                    self.assertEqual(self.grype({'path':path}), group)
+
+    def test_agreeing_paths(self):
+        package = self.npm + '/node_modules/example/package.json'
+        self.assertEqual(self.trivy(self.npm, PkgPath=package), 'npm_bundle')
+        self.assertEqual(self.grype({'path':self.npm, 'accessPath':package},
+                                   {'path':package}), 'npm_bundle')
+
+    def test_lookalikes_and_package_names_are_not_evidence(self):
+        for path in [self.npm+'-copy/a', self.yarn+'0/b', '/other'+self.npm,
+                     '/usr/local/lib/node_modules/NPM', '/app/node_modules/npm/package.json']:
+            with self.subTest(path=path):
+                self.assertEqual(self.trivy(path, PkgName='npm'), 'other')
+                self.assertEqual(self.grype({'path':path}), 'other')
+        self.assertEqual(self.trivy('Node.js', PkgName='npm'), 'ambiguous')
+
+    def test_invalid_paths_remain_ambiguous(self):
+        for bad in [None, [], {}, 1, '', '//opt/yarn-v1.22.22', 'C:/a', './opt/yarn-v1.22.22',
+                    self.npm + '/', self.npm + '//a', self.npm + '/./x', self.npm + '/../x',
+                    self.npm + '/%2e%2e/x', self.npm + '/a\\b', self.npm + '/a\nx',
+                    self.npm + '/a\x00x', self.npm + '/' + 'a'*256, '/a'*2049]:
+            with self.subTest(value=type(bad).__name__):
+                self.assertEqual(self.trivy('Node.js', PkgPath=bad), 'ambiguous')
+                self.assertEqual(self.trivy(bad, PkgPath=self.npm), 'ambiguous')
+                self.assertEqual(self.grype({'path':bad}), 'ambiguous')
+
+    def test_conflicting_locations_stay_ambiguous_in_both_orders(self):
+        for left,right in [(self.npm,self.yarn), (self.yarn,'/app/a'), (self.npm,'../x')]:
+            for a,b in [(left,right),(right,left)]:
+                self.assertEqual(self.trivy(a, PkgPath=b), 'ambiguous')
+                self.assertEqual(self.grype({'path':a},{'path':b}), 'ambiguous')
+                self.assertEqual(self.grype({'path':a,'accessPath':b}), 'ambiguous')
+
+    def test_unknown_or_malformed_sources(self):
+        for tool,report,match in [('unknown',{},{}), ('trivy',None,{}), ('trivy',{},None),
+                                  ('trivy',{}, {'PkgPath':self.npm}), ('grype',{},{}),
+                                  ('grype',{}, {'artifact':{'locations':self.yarn}})]:
+            self.assertEqual(q.finding_origin(tool, report, match), 'ambiguous')
+        self.assertEqual(self.grype(), 'ambiguous')
+        self.assertEqual(self.grype({'accessPath':self.npm}), 'ambiguous')
+        self.assertEqual(self.grype({'path':self.npm}, None), 'ambiguous')
+        self.assertEqual(self.grype(*([{'path':self.npm}]*257)), 'ambiguous')
+
+class AlpinePublicInventoryTests(unittest.TestCase):
+    prefix = 'usr/local/lib/node_modules/npm/'
+    nested = 'node_modules/@example/lib/package.json'
+    marker = 'node_modules/@example/lib/dist/esm/package.json'
+
+    def setUp(self):
+        import hashlib
+        files = {
+            self.nested: b'{"name":"@example/lib","version":"1.2.3"}\n',
+            'package.json': b'{"name":"npm","version":"11.21.3"}\n',
+            self.marker: b'{"type":"module"}\n',
+        }
+        mapping = bytearray()
+        self.inventory, self.retained = {}, {}
+        for relative in sorted(files):
+            raw = files[relative]
+            blob = b'blob ' + str(len(raw)).encode('ascii') + b'\0' + raw
+            mapping.extend(relative.encode('utf-8') + b'\0' + hashlib.sha1(blob).hexdigest().encode('ascii') + b'\n')
+            path = self.prefix + relative
+            self.inventory[path] = dict(type='file', sha256=q.sha(raw))
+            self.retained[path] = raw
+        self.pin = hashlib.sha256(mapping).hexdigest()
+        self.count = len(files)
+
+    def synthetic_pairs(self):
+        with patch.object(q, 'PUBLIC_NPM_MAPPING', self.pin), patch.object(q, 'PUBLIC_NPM_COUNT', self.count):
+            return q.public_npm_pairs(self.inventory, self.retained)
+
+    def test_exact_mapping_exposes_only_named_manifests(self):
+        self.assertEqual(self.synthetic_pairs(), {('npm', '11.21.3'), ('@example/lib', '1.2.3')})
+
+    def test_real_public_pins_reject_synthetic_inventory(self):
+        self.assertEqual(q.public_npm_pairs(self.inventory, self.retained), set())
+
+    def test_byte_change_in_unnamed_marker_withholds_every_pair(self):
+        path = self.prefix + self.marker
+        self.retained[path] += b'\n'
+        self.inventory[path]['sha256'] = q.sha(self.retained[path])
+        self.assertEqual(self.synthetic_pairs(), set())
+
+    def test_unexpected_manifest_withholds_every_pair(self):
+        path = self.prefix + 'node_modules/extra/package.json'
+        raw = b'{"name":"extra","version":"1.0.0"}'
+        self.inventory[path] = dict(type='file', sha256=q.sha(raw))
+        self.retained[path] = raw
+        self.assertEqual(self.synthetic_pairs(), set())
+
+    def test_missing_manifest_withholds_every_pair(self):
+        path = self.prefix + self.nested
+        del self.inventory[path]
+        del self.retained[path]
+        self.assertEqual(self.synthetic_pairs(), set())
+
+    def test_nonregular_manifest_cannot_use_stale_retained_bytes(self):
+        self.inventory[self.prefix + self.nested]['type'] = 'link'
+        try:
+            pairs = self.synthetic_pairs()
+        except ValueError:
+            return
+        self.assertEqual(pairs, set())
+
+class AlpineAssessment325Tests(unittest.TestCase):
+    def test_vendored_npm_visible_only_with_both_proofs(self):
+        name,version='known-lib','2.0.0'
+        row=('grype','CVE-2026-12345',name,version,'HIGH')
+        for origin,pairs,visible in [('npm_bundle',{(name,version)},1),('other',{(name,version)},0),
+                                     ('ambiguous',{(name,version)},0),('npm_bundle',set(),0),
+                                     ('npm_bundle',{(name,'3.0.0')},0)]:
+            summary={}
+            q.assess_alpine_rows(summary,[row],['language'],[(origin,'manifest')],{},
+                                 {'manifest':next(iter(pairs))} if pairs else {})
+            self.assertEqual(len(summary['findings']),visible)
+            self.assertEqual(summary['unpublishedFindingCount'],1-visible)
+            self.assertEqual(summary['nonApkOrigins'][origin],1)
+            if not visible:
+                self.assertNotIn(name,json.dumps(summary))
+            q.finish_input_inspection(summary,[row])
+            self.assertEqual(summary['base'],'BLOCKING_FINDINGS_CONFIRMED')
+
+    def test_apk_target_match_does_not_hide_residual_advisory(self):
+        summary={}
+        row=('trivy','CVE-2026-4738','zlib','1.4-r0','CRITICAL')
+        q.assess_alpine_rows(summary,[row],['os'],[('other','apk')],dict(q.APK_TARGETS),{})
+        self.assertEqual(summary['priorAdvisoryRows'],1)
+        self.assertEqual(len(summary['targetPackageMatches']),6)
+        self.assertTrue(all(summary['targetPackageMatches'].values()))
+        self.assertEqual(summary['findings'][0]['advisory'],row[1])
+
+    def test_arbiter_counts_every_row_without_disclosing_private_fields(self):
+        t,g,s,d,e,m=QualificationTests().fixtures()
+        t['Results'].append(dict(Class='lang-pkgs',Target='Node.js',Vulnerabilities=[
+            dict(Severity='LOW'),dict(PkgName='private-name',PkgPath='/usr/local/lib/node_modules/npm/package.json',
+                                    InstalledVersion='private-version',Severity='HIGH',VulnerabilityID='private-id')]))
+        g['ignoredMatches']=[dict(vulnerability={'severity':'Unknown'},
+            artifact={'type':'npm','name':'private-name','version':'2','locations':[{'path':'/opt/yarn-v1.22.22/lib/package.json'}]})]
+        origins=[];classes=[]
+        rows=q.scanner_policy(t,g,s,d,e,m,categories=classes,origins=origins)
+        self.assertEqual(rows,q.scanner_policy(t,g,s,d,e,m))
+        self.assertEqual(origins,[('npm_bundle',None),('yarn_bundle',None)])
+        summary={}
+        q.assess_alpine_rows(summary,rows,classes,origins,{},{})
+        self.assertNotIn('private-',json.dumps(summary))
+        self.assertEqual(summary['unpublishedFindingCount'],2)
+        self.assertEqual(summary['withheldCounts']['trivy']['language'],1)
+        self.assertEqual(summary['withheldCounts']['grype']['language'],1)
+        self.assertFalse(any(summary['targetPackageMatches'].values()))
+
+    def test_retention_requires_bounded_regular_final_file(self):
+        raw=b'{"name":"abc","version":"2.3.0"}'
+        name=q.NPM_ROOT+'package.json'
+        layer=MagicMock();layer.extractfile.return_value=io.BytesIO(raw)
+        item=tarfile.TarInfo(name);item.size=len(raw)
+        inventory={};retained={}
+        q.record_candidate_member(layer,item,inventory,retained)
+        self.assertEqual(retained[name],raw)
+        q.record_candidate_member(layer,tarfile.TarInfo(q.NPM_ROOT+'.wh.package.json'),inventory,retained)
+        self.assertNotIn(name,retained)
+
+    def test_unmapped_versions_and_unapproved_advisory_stay_private(self):
+        summary={}
+        row=('trivy','private-advisory','known','1','HIGH')
+        q.assess_alpine_rows(summary,[row],['language'],[('npm_bundle','manifest')],{}, {'manifest':('known','1')})
+        self.assertEqual(summary['findings'],[])
+        self.assertNotIn('private-advisory',json.dumps(summary))
+        self.assertEqual(summary['unpublishedFindingCount'],1)
+
+    def test_changed_candidate_selector_is_scoped_to_the_new_command(self):
+        workflow=Path('.github/workflows/portable-staging-foundation.yml').read_text()
+        self.assertEqual(workflow.count('BASE_CANDIDATE_ID: official-node-alpine325'),1)
+        self.assertEqual(workflow.count('BASE_CANDIDATE_ID: official-node-alpine324'),1)
+        self.assertIn('BASE_CANDIDATE_ID: official-node-alpine325\n        run: python3 scripts/portable/backend-build-scan.py --assess-alpine-325',workflow)
+
+class AlpineIdentityTests(unittest.TestCase):
+    def test_npm_path_is_specific_to_ecosystem_and_file(self):
+        path = q.NPM_ROOT+'node_modules/pkg/package.json'
+        report = dict(Class='lang-pkgs',Type='node-pkg',Target='Node.js')
+        self.assertEqual(q.finding_evidence('trivy',report,dict(PkgPath=path)),path)
+        self.assertIsNone(q.finding_evidence('trivy',dict(report,Type='python-pkg'),dict(PkgPath=path)))
+        self.assertIsNone(q.finding_evidence('trivy',dict(report,Target=q.NPM_ROOT+'package.json'),dict(PkgPath=path)))
+        self.assertIsNone(q.finding_evidence('trivy',report,dict(PkgPath=path+'/..')))
+        artifact = dict(type='npm',locations=[{'path':'/'+path}])
+        self.assertEqual(q.finding_evidence('grype',{},dict(artifact=artifact)),path)
+        self.assertIsNone(q.finding_evidence('grype',{},dict(artifact=dict(artifact,type='python'))))
+        artifact['locations'].append({'path':q.NPM_ROOT+'package.json'})
+        self.assertIsNone(q.finding_evidence('grype',{},dict(artifact=artifact)))
+
+    def test_same_pair_in_another_manifest_does_not_qualify(self):
+        record={'elsewhere':('p','1')}
+        summary={}
+        q.assess_alpine_rows(summary,[('grype','CVE-2026-12345','p','1','HIGH')],['language'],
+                             [('npm_bundle',q.NPM_ROOT+'package.json')],{},record)
+        self.assertEqual(summary['findings'],[])
+        self.assertEqual(summary['unpublishedFindingCount'],1)
+
+    def test_unapproved_os_fields_do_not_drop_valid_rows(self):
+        trivy = dict(Class='os-pkgs',Type='alpine')
+        self.assertEqual(q.finding_evidence('trivy',trivy,{}),'apk')
+        self.assertIsNone(q.finding_evidence('trivy',dict(trivy,Type='debian'),{}))
+        self.assertIsNone(q.finding_evidence('grype',{},dict(artifact=dict(type='rpm'))))
+        rows=[('trivy',advisory,'zlib','1.4-r0','HIGH') for advisory in ['private-id','CVE-2026-4738','CVE-2026-9999']]
+        summary={}
+        q.assess_alpine_rows(summary,rows,['os']*3,[('other','apk'),('other','apk'),('other',None)],q.APK_TARGETS,{})
+        self.assertEqual([r['advisory'] for r in summary['findings']],['CVE-2026-4738'])
+        self.assertEqual(summary['unpublishedFindingCount'],2)
+        self.assertNotIn('private-id',json.dumps(summary))
 
 
 if __name__=='__main__':unittest.main()

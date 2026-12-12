@@ -214,6 +214,169 @@ def final_candidate_regular(inventory, retained, name):
         parent=posixpath.dirname(parent)
     return retained[name]
 
+def finding_origin(tool, report, match):
+    """Classify image locations only. Do not infer provenance from package names."""
+    if not isinstance(match, dict):
+        return 'ambiguous'
+
+    def classify(path):
+        # Trivy may omit the image's leading slash. Never normalize bad segments.
+        if not isinstance(path, str) or not 1 <= len(path) <= 4096:
+            return 'ambiguous'
+        parts = path.removeprefix('/').split('/')
+        if any(p in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9@_.+~-]{1,255}', p)
+               for p in parts):
+            return 'ambiguous'
+        if parts[:5] == ['usr', 'local', 'lib', 'node_modules', 'npm']:
+            return 'npm_bundle'
+        if parts[:2] == ['opt', 'yarn-v1.22.22']:
+            return 'yarn_bundle'
+        return 'other'
+
+    groups = set()
+    if tool == 'trivy' and isinstance(report, dict):
+        target = report.get('Target')
+        # Node.js is a result group, not a location. It cannot identify a bundle.
+        if target != 'Node.js':
+            groups.add(classify(target))
+        if 'PkgPath' in match:
+            groups.add(classify(match['PkgPath']))
+    elif tool == 'grype':
+        artifact = match.get('artifact')
+        locations = artifact.get('locations') if isinstance(artifact, dict) else None
+        if not isinstance(locations, list) or not 1 <= len(locations) <= 256:
+            return 'ambiguous'
+        for location in locations:
+            if not isinstance(location, dict):
+                return 'ambiguous'
+            groups.add(classify(location.get('path')))
+            if 'accessPath' in location:
+                groups.add(classify(location['accessPath']))
+    return groups.pop() if len(groups) == 1 else 'ambiguous'
+
+
+# Source inventory from nodejs/node@5ce7963b998f5e944b6f18def1dbe23e7e2e164d
+# deps/npm/package.json and the recursive deps/npm/node_modules Git tree.
+NPM_ROOT = 'usr/local/lib/node_modules/npm/'
+PUBLIC_NPM_MAPPING = 'b08d1aa2d92d5d4b4384b2fd90fb820bab76392cc780a2f8a04886a398f8f6e3'
+PUBLIC_NPM_COUNT = 184
+
+
+def npm_manifest(name):
+    return name.startswith(NPM_ROOT) and posixpath.basename(name) == 'package.json'
+
+
+def finding_evidence(tool, report, match):
+    """Private lookup key for a corroborated package, never a public report value."""
+    if tool == 'trivy':
+        if report.get('Class') == 'os-pkgs' and report.get('Type') == 'alpine':
+            return 'apk'
+        if report.get('Class') != 'lang-pkgs' or report.get('Type') != 'node-pkg':
+            return None
+        paths = [report.get('Target')] if report.get('Target') != 'Node.js' else []
+        if 'PkgPath' in match:
+            paths.append(match['PkgPath'])
+    elif tool == 'grype':
+        artifact = match.get('artifact', {})
+        if artifact.get('type') == 'apk':
+            return 'apk'
+        if artifact.get('type') != 'npm':
+            return None
+        locations = artifact.get('locations')
+        if not isinstance(locations, list) or not 1 <= len(locations) <= 256:
+            return None
+        paths = []
+        for item in locations:
+            if not isinstance(item, dict):
+                return None
+            paths.append(item.get('path'))
+            if 'accessPath' in item:
+                paths.append(item['accessPath'])
+    else:
+        return None
+    if not paths or finding_origin(tool, report, match) != 'npm_bundle':
+        return None
+    canonical = {path.removeprefix('/') for path in paths}
+    if len(canonical) != 1:
+        return None
+    name = canonical.pop()
+    return name if npm_manifest(name) else None
+
+
+def public_npm_pairs(inventory, retained, *, by_path=False):
+    """Layer digests already verified. Require the complete upstream manifest set too."""
+    names = sorted(name for name in inventory if npm_manifest(name))
+    if len(names) != PUBLIC_NPM_COUNT:
+        return {} if by_path else set()
+    mapping = hashlib.sha256()
+    for name in names:
+        if inventory[name]['type'] != 'file' or name not in retained:
+            return {} if by_path else set()
+        data = final_candidate_regular(inventory, retained, name)
+        if sha(data) != inventory[name].get('sha256'):
+            return {} if by_path else set()
+        # Git's blob ID is a public identifier inside the pinned SHA256 mapping.
+        git_id = hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data,
+                              usedforsecurity=False).hexdigest()
+        mapping.update(name.removeprefix(NPM_ROOT).encode() + b'\0' + git_id.encode('ascii') + b'\n')
+    if mapping.hexdigest() != PUBLIC_NPM_MAPPING:
+        return {} if by_path else set()
+    pairs = {}
+    for name in names:
+        doc = json.loads(retained[name])
+        package, version = doc.get('name'), doc.get('version')
+        if isinstance(package, str) and isinstance(version, str):
+            pairs[name] = (package, version)
+    return pairs if by_path else set(pairs.values())
+
+
+# Fixed comparisons with the public rows from 8acd1a95 on both platforms.
+PRIOR_APK_ADVISORIES = frozenset((
+    'CVE-2026-140044', 'CVE-2026-107493', 'CVE-2026-107494', 'CVE-2026-107496',
+    'CVE-2026-121482', 'CVE-2026-124709', 'CVE-2026-84786', 'CVE-2026-88823',
+    'CVE-2026-95691', 'CVE-2026-95692', 'CVE-2026-4738',
+))
+APK_TARGETS = {
+    'busybox':'1.38.0-r9', 'busybox-binsh':'1.38.0-r9', 'ssl_client':'1.38.0-r9',
+    'libcrypto3':'3.5.10-r0', 'libssl3':'3.5.10-r0', 'zlib':'1.4-r0',
+}
+
+
+def assess_alpine_rows(summary, blocked, categories, origins, packages, npm_pairs):
+    check(len(blocked) == len(categories) == len(origins), 'FINDING_CLASS_COUNT')
+    counts = {k:0 for k in ('npm_bundle','yarn_bundle','other','ambiguous')}
+    remaining, classes, public = [], [], []
+    for row, category, (origin, proof) in zip(blocked, categories, origins):
+        _, _, package, version, _ = row
+        apk = (category == 'os' and proof == 'apk' and package in packages
+               and packages[package] == version)
+        npm = (category == 'language' and origin == 'npm_bundle' and proof is not None
+               and npm_pairs.get(proof) == (package,version))
+        check(origin in counts, 'FINDING_ORIGIN_INVALID')
+        if not apk:
+            counts[origin] += 1
+        if apk or npm:
+            try:
+                project_findings([row])
+            except ValueError:
+                pass  # Still a blocking row. Unsupported identifiers stay private.
+            else:
+                public.append(row)
+                continue
+        remaining.append(row)
+        classes.append(category)
+    summary['findings'] = project_findings(public)
+    summary['unpublishedFindingCount'] = len(remaining)
+    summary['nonApkOrigins'] = counts
+    summary['publicNpmInventoryMatched'] = bool(npm_pairs)
+    summary['withheldCounts'] = withheld_counts(remaining, classes)
+    summary['targetPackageMatches'] = {name:packages.get(name)==ver for name,ver in APK_TARGETS.items()}
+    summary['priorAdvisoryRows'] = sum(row[1] in PRIOR_APK_ADVISORIES for row in blocked)
+    check(len(public)+len(remaining) == len(blocked)
+          and sum(sum(group.values()) for group in summary['withheldCounts'].values()) == len(remaining),
+          'FINDING_CLASS_COUNT')
+
+
 def record_candidate_member(layer, member, inventory, retained, deadline=None):
     """Inspect complete virtual layers; never extract or execute image files."""
     name = canonical_candidate_name(member)
@@ -237,6 +400,8 @@ def record_candidate_member(layer, member, inventory, retained, deadline=None):
         digest = hashlib.sha256()
         parts = []
         keep = name in ('usr/local/bin/node','lib/apk/db/installed')
+        if npm_manifest(name) and member.size <= 256*1024 and len(retained) < 258:
+            keep = True
         check(not keep or member.size<=PRIVATE_LIMIT, 'RETAINED_CANDIDATE_FILE_BOUND')
         stream = layer.extractfile(member)
         while True:
@@ -268,7 +433,7 @@ def candidate_layer_members(layer, inventory, retained, budget=None):
             record_candidate_member(layer,member,inventory,retained,budget['deadline'])
     return [member for member in members if not posixpath.basename(canonical_candidate_name(member)).startswith('.wh.')]
 
-def scanner_policy(trivy, grype, sbom, config, exits, metadata):
+def scanner_policy(trivy, grype, sbom, config, exits, metadata, *, categories=None, origins=None):
     check(trivy.get('SchemaVersion') == 2 and trivy.get('Metadata', {}).get('ImageID') == config and isinstance(trivy.get('Results'), list) and trivy['Results'], 'TRIVY_SUBJECT_OR_REPORT_INVALID')
     check(all(isinstance(r,dict) and isinstance(r.get('Target'),str) and isinstance(r.get('Class'),str) for r in trivy['Results']), 'TRIVY_RESULT_INVALID')
     check(any(r.get('Class') == 'os-pkgs' and isinstance(r.get('Type'),str) for r in trivy['Results']), 'OS_COVERAGE_MISSING')
@@ -278,10 +443,21 @@ def scanner_policy(trivy, grype, sbom, config, exits, metadata):
     for r in trivy['Results']:
         check(not r.get('ModifiedFindings') and isinstance(r.get('Vulnerabilities', []), list), 'TRIVY_SUPPRESSED_OR_MALFORMED')
         for v in r.get('Vulnerabilities', []):
+            if categories is not None:
+                group = 'os' if r['Class'] == 'os-pkgs' else 'language' if r['Class'] == 'lang-pkgs' else 'other'
+                categories.append(group)
+            if origins is not None:
+                origins.append((finding_origin('trivy',r,v), finding_evidence('trivy',r,v)))
             rows.append(('trivy', v.get('VulnerabilityID'), v.get('PkgName'), v.get('InstalledVersion'), v.get('Severity', '').upper()))
     check(isinstance(grype.get('ignoredMatches', []), list), 'GRYPE_IGNORED_MALFORMED')
     for m in grype['matches'] + grype.get('ignoredMatches', []):
         v, a = m.get('vulnerability', {}), m.get('artifact', {})
+        if categories is not None:
+            kind = a.get('type')
+            group = 'os' if kind in ('apk','deb','rpm') else 'language' if kind in ('npm','javascript','python','java-archive','go-module','rust-crate','gem') else 'other'
+            categories.append(group)
+        if origins is not None:
+            origins.append((finding_origin('grype',grype,m), finding_evidence('grype',grype,m)))
         rows.append(('grype', v.get('id'), a.get('name'), a.get('version'), v.get('severity', '').upper()))
     for tool, m in metadata.items():
         updated = dt.datetime.fromisoformat(m['databaseUpdatedAt'].replace('Z', '+00:00'))
@@ -291,7 +467,25 @@ def scanner_policy(trivy, grype, sbom, config, exits, metadata):
         check(exits[tool] in {'trivy': (0, 1), 'grype': (0, 2)}[tool], 'SCANNER_PROCESS_FAILED')
     blocked = [r for r in rows if r[-1] not in ('LOW', 'MEDIUM', 'NEGLIGIBLE')]
     check(all(exits[t] == 0 or any(r[0] == t for r in blocked) for t in exits), 'SCANNER_FAILURE_WITHOUT_VALID_FINDINGS')
+    if origins is not None:
+        check(len(origins) == len(rows), 'FINDING_CLASS_COUNT')
+        origins[:] = [origin for row,origin in zip(rows,origins) if row[-1] not in ('LOW','MEDIUM','NEGLIGIBLE')]
+    if categories is not None:
+        check(len(categories) == len(rows), 'FINDING_CLASS_COUNT')
+        categories[:] = [group for row,group in zip(rows,categories) if row[-1] not in ('LOW','MEDIUM','NEGLIGIBLE')]
     return blocked
+
+
+def withheld_counts(blocked, categories, packages=None):
+    # No free-form values or package identifiers leave the private job.
+    counts = {tool:{'os':0, 'language':0, 'other':0} for tool in ('trivy','grype')}
+    check(len(categories) == len(blocked), 'FINDING_CLASS_COUNT')
+    for row, group in zip(blocked, categories):
+        tool, _, name, version, _ = row
+        check(tool in counts and group in counts[tool], 'FINDING_CLASS_INVALID')
+        if packages is None or packages.get(name) != version:
+            counts[tool][group] += 1
+    return counts
 
 def scanner_commands(root, layout, bins):
     # Pinned Trivy accepts an OCI directory; its archive input is Docker-specific.
@@ -431,35 +625,35 @@ def private_process(root, summary, unsettled):
 
 # One PR #28 synchronization, two serial native runners. This only permits
 # collection for a replacement base, never production admission.
-ALPINE_PARENT = '8ee74aa792235b141bb9d550697d8da68cf3327b'
+ALPINE_PARENT = '8acd1a959dc4cc27a82566f465858d3d7c03d680'
 ALPINE_REVISION = 'b2c4882ec26580c99b471818debd76e04aac40d7'
-ALPINE_INDEX = 'sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0'
+ALPINE_INDEX = 'sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4'
 # docker-library/repo-info@9beca99a969fc48464aa75aa5673c42e6585ccd4
-# repos/node/remote/24.24.0-alpine3.24.md. Hash the raw index before reading
+# repos/node/remote/24.24.0-alpine3.25.md. Hash the raw index before reading
 # descriptor sizes, annotations and platform from it. Each manifest binds the
 # complete config descriptor and ordered layers. Check their independent pins.
 ALPINE_PINS = {
     'amd64': {
-        'manifest': 'sha256:87993125b8cd7eb49d7e75b257f0070f652111199a624f561e199f742eb21e6d',
-        'config': 'sha256:e546d7a4116c34aab4b34a313f6ab68c7613bef224c7586a47cc28d4e4eeffef',
+        'manifest': 'sha256:f20c179292581ef2924be1cd1ccbde34a37d485fe5fa4abeca0cb703c3b20b53',
+        'config': 'sha256:6d148c640b1e614c0f92fe98d9177a790d0caeaa0536de03b86873249fe1eb55',
         'layers': [
-            'sha256:881fc932939efef04ca120ad44bbd2c0917851eb247aa4995428afb1e80ede17',
-            'sha256:cb240a5c2bcc38ee2bc84345b99965e9abb85ec2cb0070a219f2431bc5c6a454',
-            'sha256:24c35b5832d4de01d1cf8bad3107c50318e0269e4cbc5fb1043c7b0e0c751f9b',
-            'sha256:662a526c04d047c742d82b327c67033205a5c38fb625e0868908a3eb450b242a'
+            'sha256:916b0eb93fdee80c2fba4dbe91e5d1bec47c7d8424a3a15ad7f7526b3032a30b',
+            'sha256:3657a7aaa0e0d001cdb443efe10f07ebbba8eb7256415a36b07541b1c13b1051',
+            'sha256:487164e95a662de394cc9bd2a8b1a331e06801976f93a82797634478c9800b58',
+            'sha256:7b62b8e38beab85244cc1306cc9aeacc9909777a56116a30f2ca2618e58d1c90'
         ],
-        'size': 62783645
+        'size': 62802486
     },
     'arm64': {
-        'manifest': 'sha256:8c42875c7374d6b5269389f7737e7e5cd77638ab644d321a43a7cdf778f91fcd',
-        'config': 'sha256:51bc36933b51969e1ba1fa472f5bdbec145d30df347b7482a6dc589f8c768797',
+        'manifest': 'sha256:622c3b0e8242fe25743fa3f3fcf8bc42470da7a3498d40cb67565acea70951c8',
+        'config': 'sha256:25eceedebad734fcbcf7b563d16fe86b3d30cf4b7cd526e581a5b0556d94a095',
         'layers': [
-            'sha256:b90627b8f4292fd3cb63f0f27f0b11c37f04ba88ef3b78d4948ea0ace18c85e9',
-            'sha256:7688444275816f6b9dc5677d4dbd368411b716c4c8e299333f4cfa916ecd815f',
-            'sha256:f50a2d2bd4532c9a72c865d217627fd8b8fd34b2700c69ecec5522fbde2ba50d',
-            'sha256:99ab1ada7acf7dd296bc84a4ec753db3c1183d2e712d832f6848fc9bb76020fd'
+            'sha256:9da433b04da59ef99c04cb4adb18de4b272fa6f5116efa4eb779876d95e50f39',
+            'sha256:899ab5687e22168990b7296af3f6c39795d2848d5d036c87a053dcf00851ec9c',
+            'sha256:4e20e3c0ec3a414c79728f0d06e8b683e8c2039b973256eb2042197f19b4a11b',
+            'sha256:99ee7f0c39592e6f93471d8cedcc0f64fde066263e459d920f1ceac80c545f0f'
         ],
-        'size': 62404563
+        'size': 62420599
     }
 }
 
@@ -477,15 +671,15 @@ def check_alpine_event(event, source, parent, now):
     when = pr.get('updated_at')
     check(isinstance(when, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z', when),
           'BASE_CANDIDATE_EVENT_TIME')
-    start = dt.datetime(2026, 12, 12, 14, 48, 56, tzinfo=dt.timezone.utc)
-    end = dt.datetime(2026, 12, 13, 14, 40, tzinfo=dt.timezone.utc)
+    start = dt.datetime(2026, 12, 12, 15, 45, 9, tzinfo=dt.timezone.utc)
+    end = dt.datetime(2026, 12, 13, 15, 40, tzinfo=dt.timezone.utc)
     check(start <= dt.datetime.fromisoformat(when.replace('Z', '+00:00')) <= now < end,
           'BASE_CANDIDATE_EVENT_OUTSIDE_WINDOW')
 
 
 def alpine_assessment(source, arch):
     check(os.getenv('GITHUB_EVENT_NAME') == 'pull_request' and os.getenv('GITHUB_RUN_ATTEMPT') == '1'
-          and os.getenv('BASE_CANDIDATE_ID') == 'official-node-alpine324'
+          and os.getenv('BASE_CANDIDATE_ID') == 'official-node-alpine325'
           and os.getenv('GITHUB_WORKFLOW_REF', '').startswith(
               'vsairohith67/nalanda-school-erp/.github/workflows/portable-staging-foundation.yml@refs/pull/28/'),
           'BASE_CANDIDATE_EVENT_REQUIRED')
@@ -497,10 +691,10 @@ def alpine_assessment(source, arch):
         'config/recovery-integration-source-delta.json', '.github/workflows/portable-staging-foundation.yml'
     }, 'BASE_CANDIDATE_AUTHORITY_INVALID')
     check(arch in ALPINE_PINS, 'BASE_CANDIDATE_PLATFORM_MISSING')
-    return dict(id='node-24.24.0-alpine3.24', indexDigest=ALPINE_INDEX, nodeVersion='24.24.0',
+    return dict(id='node-24.24.0-alpine3.25', indexDigest=ALPINE_INDEX, nodeVersion='24.24.0',
                 nodePath='usr/local/bin/node', defaultUser='', entrypoint=['docker-entrypoint.sh'],
                 sourceGitCommit=ALPINE_REVISION,
-                sourceDockerfileSha256='ad47d19dc4df3784814cba57c7ec762b426d46d175595153046f568991cf3992')
+                sourceDockerfileSha256='c01582786d289b2686bfd5cc623bf1026933699b6219fd2fa6d35f349252ecb2')
 
 
 def alpine_metadata(arch, index, selected, manifest, config):
@@ -570,7 +764,8 @@ def inspect_runtime_base(*, replacement=False):
             else:
                 summary['inputs']['config/runtime-base-candidates.json'] = candidate['configSha256']
                 revision = '93a7bafc324a85ac1ee461604cff87cffacb6d7a'
-            vendor_source = request('https://raw.githubusercontent.com/nodejs/docker-node/'+revision+'/24/alpine3.24/Dockerfile', 262144)
+            recipe = '/24/alpine3.25/Dockerfile' if replacement else '/24/alpine3.24/Dockerfile'
+            vendor_source = request('https://raw.githubusercontent.com/nodejs/docker-node/'+revision+recipe, 262144)
             check(sha(vendor_source) == candidate['sourceDockerfileSha256'], 'BASE_VENDOR_SOURCE_SUBSTITUTED')
             write(root/'vendor-Dockerfile',vendor_source)
             summary['vendorSourceSha256'] = sha(vendor_source)
@@ -682,12 +877,17 @@ def inspect_runtime_base(*, replacement=False):
         summary['base']='REPORT_VALIDATION_ATTEMPTED'
         reports=capture_reports(root,subject,summary)
         trivy,grype,sbom=[reports[n] for n in ('trivy.json','grype.json','sbom.json')]
-        blocked=scanner_policy(trivy,grype,sbom,subject,dict(trivy=t_exit,grype=g_exit),metadata)
-        # Public input package identity must come from separately inspected vendor bytes.
-        public_rows=[r for r in blocked if packages.get(r[2]) == r[3]]
+        categories = [] if replacement else None
+        origins = [] if replacement else None
+        blocked=scanner_policy(trivy,grype,sbom,subject,dict(trivy=t_exit,grype=g_exit),metadata,
+                               categories=categories,origins=origins)
         summary['blockingFindingCount']=len(blocked)
-        summary['findings']=project_findings(public_rows)
-        summary['unpublishedFindingCount']=len(blocked)-len(public_rows)
+        if replacement:
+            assess_alpine_rows(summary,blocked,categories,origins,packages,public_npm_pairs(inventory,retained,by_path=True))
+        else:
+            public_rows=[r for r in blocked if packages.get(r[2]) == r[3]]
+            summary['findings']=project_findings(public_rows)
+            summary['unpublishedFindingCount']=len(blocked)-len(public_rows)
         finish_input_inspection(summary, blocked)
         if replacement and not blocked:
             # The corrected upstream source alone cannot prove the installed binary.
@@ -849,7 +1049,7 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ['--retain-prior-block']:
         return retain_prior_blocked_base()
-    if args == ['--assess-node-24-24']:
+    if args == ['--assess-alpine-325']:
         return inspect_runtime_base(replacement=True)
     if args == ['--base-only']:
         return inspect_runtime_base()

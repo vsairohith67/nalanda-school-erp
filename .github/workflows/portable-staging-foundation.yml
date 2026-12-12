@@ -421,11 +421,13 @@ jobs:
         with: { ref: "${{ env.EXPECTED_SHA }}", persist-credentials: false, fetch-depth: 0 }
       - name: Verify HARNESS_ONLY no-launch and refusal controls
         run: python3 tests/backend-build-scan.test.py
-      - name: Assess the pinned replacement Alpine image on this one synchronization
-        if: ${{ github.event.action == 'synchronize' && github.event.before == '8ee74aa792235b141bb9d550697d8da68cf3327b' && github.run_attempt == '1' }}
-        run: python3 scripts/portable/backend-build-scan.py --assess-node-24-24
+      - name: Assess the patched Alpine 3.25 candidate on this one synchronization
+        if: ${{ github.event.action == 'synchronize' && github.event.before == '8acd1a959dc4cc27a82566f465858d3d7c03d680' && github.run_attempt == '1' }}
+        env:
+          BASE_CANDIDATE_ID: official-node-alpine325
+        run: python3 scripts/portable/backend-build-scan.py --assess-alpine-325
       - name: Retain exact prior blocking evidence without rescanning rejected bytes
-        if: ${{ !(github.event.action == 'synchronize' && github.event.before == '8ee74aa792235b141bb9d550697d8da68cf3327b' && github.run_attempt == '1') }}
+        if: ${{ !(github.event.action == 'synchronize' && github.event.before == '8acd1a959dc4cc27a82566f465858d3d7c03d680' && github.run_attempt == '1') }}
         run: python3 scripts/portable/backend-build-scan.py --retain-prior-block
       - name: Publish bounded qualification metadata only
         if: always()
