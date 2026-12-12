@@ -1,5 +1,5 @@
 import {beforeAll,afterAll,it,expect,vi} from "vitest";
-import {PrismaClient} from "@prisma/client";
+import {PrismaClient,type Prisma} from "@prisma/client";
 import {mkdtempSync,readFileSync,readdirSync,lstatSync,existsSync,realpathSync,writeFileSync} from "node:fs";
 import {randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
@@ -46,17 +46,23 @@ const year="2026-27",now=new Date("2026-09-27T00:00:00Z"),date=(s:string)=>new D
 const q:Query={family:"ACADEMIC",schoolId:"school",academicYear:year,targets:[{id:"scope7",examId:"exam7"}],sourceState:"ISSUED",comparator:"LT",threshold:60,sort:"NAME",direction:"ASC",page:1,pageSize:25};
 const fees:Query={...q,family:"FEES",targets:[{id:"scope7"}],sourceState:"CURRENT",comparator:"GT",threshold:0,term:2};
 const attendance:Query={...q,family:"ATTENDANCE",targets:[{id:"scope7"}],sourceState:"LOCKED",threshold:80,from:"2026-06-01",to:"2026-06-03"};
-async function identity(role:string,scope?:IntelligentReportsObservation) {
-  const userCreate=()=>db.user.create({data:{name:`SYNTHETIC ${role}`,username:`synthetic-${role}`,passwordHash:"SYNTHETIC-NOT-A-CREDENTIAL",role}});
+async function observedFixtureWrites<T>(scope:IntelligentReportsObservation,write:(client:Prisma.TransactionClient)=>Promise<T>) {
+  // Preserve the direct PostgreSQL path. On SQLite the outer phase includes
+  // begin/commit and cancellation checks. Each write retains its own phase.
+  if(postgres)return write(db);
+  return scope.phase("fixture-create",()=>db.$transaction(write));
+}
+async function identity(role:string,scope?:IntelligentReportsObservation,client:Prisma.TransactionClient=db) {
+  const userCreate=()=>client.user.create({data:{name:`SYNTHETIC ${role}`,username:`synthetic-${role}`,passwordHash:"SYNTHETIC-NOT-A-CREDENTIAL",role}});
   const user=await(scope?scope.phase("report-user-create",userCreate):userCreate());
-  const roleCreate=()=>db.userRoleAssignment.create({data:{userId:user.id,role,reason:"SYNTHETIC",validFrom:date("2026-01-01")}});
+  const roleCreate=()=>client.userRoleAssignment.create({data:{userId:user.id,role,reason:"SYNTHETIC",validFrom:date("2026-01-01")}});
   const assignment=await(scope?scope.phase("report-role-create",roleCreate):roleCreate());
-  const sessionCreate=()=>db.authSession.create({data:{userId:user.id,activeRoleAssignmentId:assignment.id,tokenHash:`synthetic-${role}`,credentialVersion:1,authorizationVersion:1,expiresAt:new Date(Date.now()+3600000),deviceSummary:"SYNTHETIC",browserSummary:"SYNTHETIC",networkEvidenceMasked:"SYNTHETIC"}});
+  const sessionCreate=()=>client.authSession.create({data:{userId:user.id,activeRoleAssignmentId:assignment.id,tokenHash:`synthetic-${role}`,credentialVersion:1,authorizationVersion:1,expiresAt:new Date(Date.now()+3600000),deviceSummary:"SYNTHETIC",browserSummary:"SYNTHETIC",networkEvidenceMasked:"SYNTHETIC"}});
   const session=await(scope?scope.phase("report-session-create",sessionCreate):sessionCreate());
   return {userId:user.id,roleAssignmentId:assignment.id,sessionId:session.id};
 }
-async function grant(who:Identity,permission:string,effect="ALLOW",scope?:IntelligentReportsObservation) {
-  const create=()=>db.userPermissionOverride.create({data:{userId:who.userId,permission,effect,reason:"SYNTHETIC test grant",createdByUserId:actor.userId,validFrom:date("2026-01-01")}});
+async function grant(who:Identity,permission:string,effect="ALLOW",scope?:IntelligentReportsObservation,client:Prisma.TransactionClient=db) {
+  const create=()=>client.userPermissionOverride.create({data:{userId:who.userId,permission,effect,reason:"SYNTHETIC test grant",createdByUserId:actor.userId,validFrom:date("2026-01-01")}});
   return scope?scope.phase("report-grant-create",create):create();
 }
 async function initialRoleGrants(who:Identity,scope:IntelligentReportsObservation) {
@@ -170,14 +176,26 @@ it("enforces production OFF, role OFF, user deny, export OFF and stale sessions"
 it("eligible leadership needs module grants; Accountant academics require explicit underlying grant",async(context)=>{
   for(const [role,caseId] of [["DIRECTOR","role-director"],["PRINCIPAL","role-principal"],["ACCOUNTANT","role-accountant"],["ADMIN","role-admin"],["TEACHER","role-teacher"],["PARENT","role-parent"],["STUDENT","role-student"],["VIEWER","role-viewer"],["COMPUTER_OPERATOR","role-computer-operator"],["GATE_STAFF","role-gate-staff"]] as const){
     await observedReportingRole(context,caseId,async scope=>{
-    const who=await identity(role,scope);await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who)).rejects.toMatchObject({code:"ACCESS_DENIED"});});
-    const roleGrant=(permission:string)=>grant(who,permission,"ALLOW",scope);
+    const who=await observedFixtureWrites(scope,client=>identity(role,scope,client));
+    await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who)).rejects.toMatchObject({code:"ACCESS_DENIED"});});
+    const roleGrant=(permission:string,client:Prisma.TransactionClient=db)=>grant(who,permission,"ALLOW",scope,client);
     await initialRoleGrants(who,scope);
     if(["DIRECTOR","PRINCIPAL","ACCOUNTANT"].includes(role)){
       await scope.phase("report-authorization",()=>authorize(db,who,"FEES"));
       if(role==="ACCOUNTANT")await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ACADEMIC")).rejects.toMatchObject({code:"ACCESS_DENIED"});});
       await roleGrant("VIEW_EXAM_REPORTS");await scope.phase("report-authorization",()=>authorize(db,who,"ACADEMIC"));
-      if(role==="ACCOUNTANT"){await roleGrant("USE_IR_ATTENDANCE");await roleGrant("VIEW_STUDENT_ATTENDANCE_REPORTS");await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ATTENDANCE")).rejects.toMatchObject({code:"ACCESS_DENIED"});});await roleGrant("EXPORT_INTELLIGENT_REPORTS");await roleGrant("EXPORT_EXAM_REPORTS");await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ACADEMIC",true)).rejects.toMatchObject({code:"ACCESS_DENIED"});});}
+      if(role==="ACCOUNTANT"){
+        await observedFixtureWrites(scope,async client=>{
+          await roleGrant("USE_IR_ATTENDANCE",client);
+          await roleGrant("VIEW_STUDENT_ATTENDANCE_REPORTS",client);
+        });
+        await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ATTENDANCE")).rejects.toMatchObject({code:"ACCESS_DENIED"});});
+        await observedFixtureWrites(scope,async client=>{
+          await roleGrant("EXPORT_INTELLIGENT_REPORTS",client);
+          await roleGrant("EXPORT_EXAM_REPORTS",client);
+        });
+        await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ACADEMIC",true)).rejects.toMatchObject({code:"ACCESS_DENIED"});});
+      }
     }else await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"FEES")).rejects.toMatchObject({code:"ACCESS_DENIED"});});
     });
   }

@@ -113,7 +113,39 @@ it("Native draft reset keeps a rejected wipe locked and blocks a replacement ses
 
 const missingReferenceText = "Connect once and download current reference data before creating an offline draft.";
 
-async function attemptDraftWithoutReferences(section: "Workspace" | "Finance drafts", amount: string) {
+function localDraftNotice(screen: any) {
+  const panel = find(screen, node => node.props?.className === "panel draft-panel");
+  const children = panel.props.children;
+  const saveIndex = children.findIndex((item: any) => item?.props?.children === "Save encrypted draft");
+  expect(saveIndex).toBeGreaterThan(0);
+  const region = children[saveIndex - 1];
+  expect(region.type).toBe("div");
+  const status = region.props.children[0];
+  expect(status.type).toBe("span");
+  expect(status.props).toMatchObject({ role: "status", "aria-atomic": "true" });
+  expect(find(status, node => node.type === "button")).toBeUndefined();
+  return { region, status, dismiss: find(region, node => node.props?.["aria-label"] === "Dismiss message") };
+}
+
+function namedDraftNotices(tree: any): any[] {
+  if (!tree || typeof tree !== "object") return [];
+  return [
+    ...(tree.props?.id === "native-app-notice" ? [tree] : []),
+    ...[tree.props?.children].flat(Infinity).flatMap(child => namedDraftNotices(child))
+  ];
+}
+
+function expectEmptyDraftNotice(screen: any) {
+  const local = localDraftNotice(screen);
+  expect(local.region.props.className).toBeUndefined();
+  expect(local.status.props.id).toBeUndefined();
+  expect(local.status.props.children).toBe("");
+  expect(find(local.region, node => node.type === "button")).toBeUndefined();
+  expect(local.dismiss).toBeUndefined();
+  return local;
+}
+
+async function attemptDraftWithoutReferences(section: "Workspace" | "Finance drafts", amount: string, beforeSave: (screen: any) => void) {
   vi.mocked(observeDraftSave).mockClear();
   h.sessions = [{
     initialize: async () => {}, getSecureJson: async () => null,
@@ -124,36 +156,50 @@ async function attemptDraftWithoutReferences(section: "Workspace" | "Finance dra
   const field = (id: string) => find(render(), node => node.props?.id === id).props;
   field("draft-purpose").onChange({ target: { value: "Synthetic purpose" } });
   field("draft-amount").onChange({ target: { value: amount } });
-  const save = find(render(), node => node.type === "button" && node.props.children === "Save encrypted draft");
+  const before = render();
+  beforeSave(before);
+  const save = find(before, node => node.type === "button" && node.props.children === "Save encrypted draft");
   await save.props.onClick();
   return render();
 }
 
 it.each(["Workspace", "Finance drafts"] as const)("Draft refusal placement keeps the exact reason beside Save on %s", async section => {
   try {
-    const screen = await attemptDraftWithoutReferences(section, "1.00");
-    const panel = find(screen, node => node.props?.className === "panel draft-panel");
-    const children = panel.props.children;
-    const saveIndex = children.findIndex((item: any) => item?.props?.children === "Save encrypted draft");
-    expect(saveIndex).toBeGreaterThan(0);
-    const notice = children[saveIndex - 1];
-    expect(notice.props).toMatchObject({ id: "native-app-notice", role: "status" });
-    expect(find(notice, node => node.type === "span" && node.props.children === missingReferenceText)).toBeDefined();
-    expect(find(screen, node => node.props?.id === "native-app-notice")).toBe(notice);
+    const screen = await attemptDraftWithoutReferences(section, "1.00", before => {
+      expectEmptyDraftNotice(before);
+      expect(namedDraftNotices(before)).toEqual([]);
+      expect(vi.mocked(observeDraftSave).mock.calls).toEqual([]);
+    });
+    const { region, status, dismiss } = localDraftNotice(screen);
+    expect(region.props.className).toBe("notice");
+    expect(status.props.id).toBe("native-app-notice");
+    expect(status.props.children).toBe(missingReferenceText);
+    expect(namedDraftNotices(screen)).toEqual([status]);
+    expect(dismiss.type).toBe("button");
+    expect(region.props.children[1]).toBe(dismiss);
     expect(find(screen, node => node.type === "span" && node.props.children === "0 items")).toBeDefined();
     expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"], ["DRAFT_SAVE_REFERENCE_REQUIRED"]]);
-    find(notice, node => node.props?.["aria-label"] === "Dismiss message").props.onClick();
-    expect(find(render(), node => node.props?.id === "native-app-notice")).toBeUndefined();
+    dismiss.props.onClick();
+    const dismissed = render();
+    expectEmptyDraftNotice(dismissed);
+    expect(namedDraftNotices(dismissed)).toEqual([]);
     expect(draftFields().form).toMatchObject({ summary: "Synthetic purpose", amount: "1.00" });
   } finally { vi.unstubAllGlobals(); }
 });
 
 it("Draft refusal placement keeps validation ahead of reference checks and outside the draft panel", async () => {
   try {
-    const screen = await attemptDraftWithoutReferences("Workspace", "0");
+    const screen = await attemptDraftWithoutReferences("Workspace", "0", before => {
+      expectEmptyDraftNotice(before);
+      expect(namedDraftNotices(before)).toEqual([]);
+      expect(vi.mocked(observeDraftSave).mock.calls).toEqual([]);
+    });
     const notice = (node: any) => node.props?.id === "native-app-notice";
-    expect(find(screen, notice).props.children[0]).toBe("Enter a valid positive amount.");
+    const global = find(screen, notice);
+    expect(global.props.children[0]).toBe("Enter a valid positive amount.");
     expect(find(find(screen, node => node.props?.className === "panel draft-panel"), notice)).toBeUndefined();
+    expect(namedDraftNotices(screen)).toEqual([global]);
+    expectEmptyDraftNotice(screen);
     expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"], ["DRAFT_SAVE_VALIDATION_AMOUNT"]]);
   } finally { vi.unstubAllGlobals(); }
 });

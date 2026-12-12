@@ -272,7 +272,7 @@ export function App() {
   // The workspace summary can put a page-level refusal above a phone's viewport.
   const showingDrafts = active === "workspace" || active === "drafts";
   const bySave = showingDrafts && notice === referenceRequiredNotice;
-  const message = notice ? <div id="native-app-notice" className="notice" role="status">{bySave ? <span>{notice}</span> : notice}<button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div> : null;
+  const dismiss = <button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button>;
 
   return (
     <div className="app-frame">
@@ -294,7 +294,7 @@ export function App() {
         {!online || !profile.remoteConfigured ? <div className="offline-banner"><CloudOff /><div><strong>{!online ? "You are offline." : "No remote server is configured."}</strong><span>Drafts stay encrypted on this device and sync only after server permission, device and business-rule checks.</span></div></div> : null}
         {compatibility !== "UNKNOWN" && compatibility !== "READY" ? <div className="offline-banner" role="alert"><AlertTriangle /><div><strong>{compatibility.replaceAll("_", " ")}</strong><span>Server mutation is blocked. Local encrypted drafts are preserved for review after the condition is resolved.</span></div></div> : null}
         {refreshState ? <div role="status" aria-live="polite" data-reference-refresh={JSON.stringify(refreshState)}>Reference refresh: {refreshState.stage.toLowerCase().replaceAll("_", " ")}</div> : null}
-        {!bySave && message}
+        {!bySave && notice && <div id="native-app-notice" className="notice" role="status">{notice}{dismiss}</div>}
 
         {showingDrafts ? <>
           <section className="summary-grid" aria-label="Workspace summary">
@@ -311,7 +311,11 @@ export function App() {
               <label htmlFor="draft-purpose">Student, vendor or purpose<input id="draft-purpose" value={form.summary} maxLength={120} onChange={(event) => setForm({ ...form, summary: event.target.value })} placeholder="e.g. April fee · NPS-1042" /></label>
               <label htmlFor="draft-amount">Amount (₹)<input id="draft-amount" inputMode="decimal" value={form.amount} onChange={(event) => setForm({ ...form, amount: event.target.value })} placeholder="0.00" /></label>
               <div className="safety-note"><AlertTriangle /><p><strong>This is a draft, not a receipt.</strong><br />The server remains authoritative for balances, permissions, receipt numbers and posting.</p></div>
-              {bySave && message}
+              {/* Mount the live region before Save. Only the reason belongs in the announcement. */}
+              <div className={bySave ? "notice" : undefined}>
+                <span id={bySave ? "native-app-notice" : undefined} role="status" aria-atomic="true">{bySave ? notice : ""}</span>
+                {bySave && dismiss}
+              </div>
               <button className="primary" onClick={saveDraft}>Save encrypted draft</button>
             </article>
 
