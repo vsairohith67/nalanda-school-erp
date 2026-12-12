@@ -2,10 +2,11 @@ import {it,expect,vi,beforeEach} from "vitest";
 // UNIT_OR_CONTRACT: real App closures; React scheduling, DOM and vault IO doubled.
 const h=vi.hoisted(()=>({states:[] as any[],refs:[] as any[],effects:[] as any[],s:0,r:0,e:0,visibility:()=>{},sessions:[] as any[]}));
 vi.mock("react",async original=>({...await original<typeof import("react")>(),useState:(initial:any)=>{const i=h.s++;if(!(i in h.states))h.states[i]=typeof initial==="function"?initial():initial;return [h.states[i],(v:any)=>{h.states[i]=typeof v==="function"?v(h.states[i]):v;}];},useRef:(initial:any)=>{const i=h.r++;return h.refs[i]??(h.refs[i]={current:initial});},useMemo:(f:any)=>f(),useEffect:(f:any)=>{h.effects[h.e++]=f;}}));
-vi.mock("./native",()=>({exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:async()=>{},recordDiagnostic:async()=>{}}));
+vi.mock("./native",()=>({observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:async()=>{},recordDiagnostic:async()=>{}}));
 vi.mock("./auth",()=>({APP_VERSION:"0.1.0",invalidateNativeCredentialWork:async()=>{},nativeCredentialGeneration:()=>0}));
 vi.mock("./offline-adapter",()=>({NativeOfflineStorageAdapter:class{drafts={list:async()=>[]};references={current:async()=>null};referenceCommit={read:async()=>null};}}));
 import {App} from "./App";
+import {observeDraftSave} from "./native";
 function render(){h.s=h.r=h.e=0;const tree=App();h.effects[1]();return tree;}
 function find(tree:any,predicate:(x:any)=>boolean):any{if(!tree||typeof tree!=="object")return; if(predicate(tree))return tree;for(const child of [tree.props?.children].flat(Infinity)){const found=find(child,predicate);if(found)return found;}}
 beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
@@ -101,5 +102,52 @@ it("Native draft reset keeps a rejected wipe locked and blocks a replacement ses
     await expect(render().props.onUnlock("2".repeat(8))).rejects.toBe(failure);
     expect(h.sessions).toHaveLength(1);
     expect(find(render(), node => node.props?.id === "draft-purpose")).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+const missingReferenceText = "Connect once and download current reference data before creating an offline draft.";
+
+async function attemptDraftWithoutReferences(section: "Workspace" | "Finance drafts", amount: string) {
+  vi.mocked(observeDraftSave).mockClear();
+  h.sessions = [{
+    initialize: async () => {}, getSecureJson: async () => null,
+    deviceId: async () => "unit-only", lock: async () => {}
+  }];
+  await render().props.onUnlock("1".repeat(8));
+  find(render(), node => node.type === "button" && node.props.children?.some?.((part: unknown) => part === (section === "Finance drafts" ? "Finance drafts " : section))).props.onClick();
+  const field = (id: string) => find(render(), node => node.props?.id === id).props;
+  field("draft-purpose").onChange({ target: { value: "Synthetic purpose" } });
+  field("draft-amount").onChange({ target: { value: amount } });
+  const save = find(render(), node => node.type === "button" && node.props.children === "Save encrypted draft");
+  await save.props.onClick();
+  return render();
+}
+
+it.each(["Workspace", "Finance drafts"] as const)("Draft refusal placement keeps the exact reason beside Save on %s", async section => {
+  try {
+    const screen = await attemptDraftWithoutReferences(section, "1.00");
+    const panel = find(screen, node => node.props?.className === "panel draft-panel");
+    const children = panel.props.children;
+    const saveIndex = children.findIndex((item: any) => item?.props?.children === "Save encrypted draft");
+    expect(saveIndex).toBeGreaterThan(0);
+    const notice = children[saveIndex - 1];
+    expect(notice.props).toMatchObject({ id: "native-app-notice", role: "status" });
+    expect(find(notice, node => node.type === "span" && node.props.children === missingReferenceText)).toBeDefined();
+    expect(find(screen, node => node.props?.id === "native-app-notice")).toBe(notice);
+    expect(find(screen, node => node.type === "span" && node.props.children === "0 items")).toBeDefined();
+    expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"], ["DRAFT_SAVE_REFERENCE_REQUIRED"]]);
+    find(notice, node => node.props?.["aria-label"] === "Dismiss message").props.onClick();
+    expect(find(render(), node => node.props?.id === "native-app-notice")).toBeUndefined();
+    expect(draftFields().form).toMatchObject({ summary: "Synthetic purpose", amount: "1.00" });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("Draft refusal placement keeps validation ahead of reference checks and outside the draft panel", async () => {
+  try {
+    const screen = await attemptDraftWithoutReferences("Workspace", "0");
+    const notice = (node: any) => node.props?.id === "native-app-notice";
+    expect(find(screen, notice).props.children[0]).toBe("Enter a valid positive amount.");
+    expect(find(find(screen, node => node.props?.className === "panel draft-panel"), notice)).toBeUndefined();
+    expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"], ["DRAFT_SAVE_VALIDATION_AMOUNT"]]);
   } finally { vi.unstubAllGlobals(); }
 });

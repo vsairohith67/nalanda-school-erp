@@ -175,7 +175,10 @@ describe("V1 J2/J3 same-student normal finance boundaries", () => {
     expect(await db.miscIncomeReceipt.count()).toBe(1);
   });
   it("reauthenticates independent concession actors, applies/replays/reverses exact relief and preserves the same student's sale plus current/future fees", async () => {
-    const [prep, review, approve, apply] = await Promise.all([actor(), actor(), actor(), actor()]);
+    // The four independent fixtures write to one SQLite file. Finish each before starting the next.
+    const [prep, review, approve, apply] = postgres
+      ? await Promise.all([actor(), actor(), actor(), actor()])
+      : [await actor(), await actor(), await actor(), await actor()];
     const row = await student(), control = await student();
     const enrollment = await db.academicYearEnrollment.findUniqueOrThrow({ where: { studentId_academicYear: { studentId: row.id, academicYear: "2025-26" } } });
     await db.feeStructure.createMany({ data: ["2026-27", "2027-28"].map(academicYear => ({ academicYear, className: "VI", termAmount: 1000,

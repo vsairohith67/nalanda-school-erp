@@ -18,6 +18,8 @@ const seedDrafts: LocalDraft[] = [
   previewDraft("preview-3", "MISC_INCOME", "Hall booking receipt", 75000, "CONFLICT", "2026-08-25T08:45:00.000Z")
 ];
 
+const referenceRequiredNotice = "Connect once and download current reference data before creating an offline draft.";
+
 function freshDraftForm(): DraftForm {
   return { type: "FEE_PAYMENT", summary: "", amount: "", primaryRef: "", secondaryRef: "", tertiaryRef: "", academicYear: "2026-27" };
 }
@@ -83,7 +85,7 @@ export function App() {
       const contract = referencePack ? buildDraftContract(form, referencePack) : null;
       if (isNativeRuntime() && !contract) {
         observedStage = "REFERENCE_REQUIRED";
-        throw new Error("Connect once and download current reference data before creating an offline draft.");
+        throw new Error(referenceRequiredNotice);
       }
       const draft: LocalDraft = { ...localDraft, payload: contract?.payload ?? {}, referenceSnapshotVersion: referencePack?.snapshotVersion ?? "", baseEntityVersion: contract?.baseEntityVersion ?? null };
       if (isNativeRuntime()) {
@@ -253,6 +255,11 @@ export function App() {
 
   if (locked) return <LockScreen onUnlock={unlock} profile={profile} lockFailure={lockPending.current !== null && notice.startsWith("APP_LOCK_FAILED:")} />;
 
+  // The workspace summary can put a page-level refusal above a phone's viewport.
+  const showingDrafts = active === "workspace" || active === "drafts";
+  const bySave = showingDrafts && notice === referenceRequiredNotice;
+  const message = notice ? <div id="native-app-notice" className="notice" role="status">{bySave ? <span>{notice}</span> : notice}<button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div> : null;
+
   return (
     <div className="app-frame">
       <aside className="sidebar">
@@ -273,9 +280,9 @@ export function App() {
         {!online || !profile.remoteConfigured ? <div className="offline-banner"><CloudOff /><div><strong>{!online ? "You are offline." : "No remote server is configured."}</strong><span>Drafts stay encrypted on this device and sync only after server permission, device and business-rule checks.</span></div></div> : null}
         {compatibility !== "UNKNOWN" && compatibility !== "READY" ? <div className="offline-banner" role="alert"><AlertTriangle /><div><strong>{compatibility.replaceAll("_", " ")}</strong><span>Server mutation is blocked. Local encrypted drafts are preserved for review after the condition is resolved.</span></div></div> : null}
         {refreshState ? <div role="status" aria-live="polite" data-reference-refresh={JSON.stringify(refreshState)}>Reference refresh: {refreshState.stage.toLowerCase().replaceAll("_", " ")}</div> : null}
-        {notice ? <div id="native-app-notice" className="notice" role="status">{notice}<button aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div> : null}
+        {!bySave && message}
 
-        {active === "workspace" || active === "drafts" ? <>
+        {showingDrafts ? <>
           <section className="summary-grid" aria-label="Workspace summary">
             <article><span className="icon navy"><IndianRupee /></span><div><small>Local draft value</small><strong>{formatCurrency(drafts.reduce((sum, draft) => sum + draft.amountPaise, 0))}</strong><p>Not posted to school accounts</p></div></article>
             <article><span className="icon amber"><RefreshCcw /></span><div><small>Awaiting server checks</small><strong>{pending}</strong><p>Safe to close and resume</p></div></article>
@@ -290,6 +297,7 @@ export function App() {
               <label htmlFor="draft-purpose">Student, vendor or purpose<input id="draft-purpose" value={form.summary} maxLength={120} onChange={(event) => setForm({ ...form, summary: event.target.value })} placeholder="e.g. April fee · NPS-1042" /></label>
               <label htmlFor="draft-amount">Amount (₹)<input id="draft-amount" inputMode="decimal" value={form.amount} onChange={(event) => setForm({ ...form, amount: event.target.value })} placeholder="0.00" /></label>
               <div className="safety-note"><AlertTriangle /><p><strong>This is a draft, not a receipt.</strong><br />The server remains authoritative for balances, permissions, receipt numbers and posting.</p></div>
+              {bySave && message}
               <button className="primary" onClick={saveDraft}>Save encrypted draft</button>
             </article>
 
