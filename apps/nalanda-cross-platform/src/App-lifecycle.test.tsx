@@ -65,7 +65,10 @@ it("Native draft reset clears unsaved fields before a waiting replacement unlock
     await Promise.all([pending, unlocking]);
     expect(wipe).toHaveBeenCalledOnce();
     expect(h.sessions).toHaveLength(0);
-    selectAppSection("Workspace");
+    const workspace = render();
+    const selected = find(workspace, node => node.type === "button" && node.props.className === "active");
+    expect(selected?.props.children).toContain("Workspace");
+    expect(find(workspace, node => node.type === "span" && node.props.children === "0 items")).toBeDefined();
     expect(draftFields().form).toEqual(initial);
     expect(input("draft-purpose").value).toBe("");
     expect(input("draft-amount").value).toBe("");

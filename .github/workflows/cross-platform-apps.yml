@@ -430,6 +430,9 @@ jobs:
   ios:
     name: iOS simulator build and shared UI gate
     runs-on: macos-15
+    concurrency:
+      group: nps-cross-platform-apps-apple-${{ github.run_id }}-${{ github.run_attempt }}-arm64
+      queue: max
     timeout-minutes: 70
     env:
       RUSTUP_TOOLCHAIN: "1.97.1"
@@ -631,6 +634,9 @@ jobs:
           - { runner: macos-15-intel, target: x86_64-apple-darwin }
           - { runner: macos-15, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: nps-cross-platform-apps-apple-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner == 'macos-15' && 'arm64' || matrix.target }}
+      queue: max
     timeout-minutes: 45
     env:
       RUSTUP_HOME: ${{ github.workspace }}/tmp/nalanda-minimum-rustup
@@ -678,6 +684,9 @@ jobs:
           - { runner: macos-15, target: aarch64-apple-ios-sim }
           - { runner: macos-15-intel, target: x86_64-apple-ios }
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: nps-cross-platform-apps-apple-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner == 'macos-15' && 'arm64' || matrix.target }}
+      queue: max
     timeout-minutes: 45
     env:
       RUSTUP_HOME: ${{ github.workspace }}/tmp/nalanda-minimum-rustup

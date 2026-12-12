@@ -246,6 +246,7 @@ export function App() {
       if (tokens) await nativeSessionRequest(vault, tokens, "LOGOUT").catch(() => undefined);
       await vault.wipe(); await resetLocalCache(confirmation);
       setForm(freshDraftForm());
+      setActive("workspace");
     })();
     lockPending.current = pending; await pending; lockPending.current = null;
   }
