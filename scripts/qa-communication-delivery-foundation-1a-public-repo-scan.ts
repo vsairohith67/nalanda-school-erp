@@ -57,6 +57,9 @@ allowedRootFiles.add("scripts/portable/windows-compiler-ci.d.mts");
 // Exact independently reviewed Save observation source; all content checks remain.
 allowedRootFiles.add("apps/nalanda-cross-platform/src/draft-save-observation.ts");
 allowedRootFiles.add("apps/nalanda-cross-platform/src/styles.css");
+// Exact native money parser and its focused tests retain all text and content checks.
+allowedRootFiles.add("apps/nalanda-cross-platform/src/domain.ts");
+allowedRootFiles.add("apps/nalanda-cross-platform/src/domain.test.ts");
 const secretPatterns: Array<[string, RegExp]> = [
   ["private-key", /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
   ["github-token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],

@@ -23,6 +23,9 @@ const reviewedNativeFiles = new Set(["apps/nalanda-cross-platform/tests/native/a
 // Exact independently reviewed Save observation source; all content checks remain.
 reviewedNativeFiles.add("apps/nalanda-cross-platform/src/draft-save-observation.ts");
 reviewedNativeFiles.add("apps/nalanda-cross-platform/src/styles.css");
+// Exact native money parser and its focused tests retain all text and content checks.
+reviewedNativeFiles.add("apps/nalanda-cross-platform/src/domain.ts");
+reviewedNativeFiles.add("apps/nalanda-cross-platform/src/domain.test.ts");
 const onboardingScopedPaths = [
   "config/onboarding", "templates/onboarding", "docs/REAL_DATA_ONBOARDING_PREPARATION.md", "docs/prompts/REAL_DATA_ONBOARDING_1A_R1.md",
   "lib/onboarding-preparation.ts", "scripts/onboarding-preparation.ts",

@@ -587,3 +587,74 @@ it.each([false, true])("Device support placement preserves the action order with
     expect(f.old.wipe).not.toHaveBeenCalled();
   } finally { await f.cleanup(); }
 });
+
+
+// UNIT/CONTRACT: real App/domain handlers, existing valid synthetic references
+// and gated memory storage; no real reference admission, money, SDK or device.
+function nativePaiseSave(f: Awaited<ReturnType<typeof draftOperationFixture>>, type: "FEE_PAYMENT" | "EXPENSE_DRAFT" | "MISC_INCOME", amount: string) {
+  const pack=f.store.reference;
+  let primaryRef="UNIT-001",secondaryRef="",tertiaryRef="";
+  if(type==="EXPENSE_DRAFT") {
+    primaryRef="unit-paise-vendor";secondaryRef="unit-paise-category";tertiaryRef="unit-paise-department";
+    pack.vendors.push({id:primaryRef,name:"Synthetic vendor"});
+    pack.expenseCategories.push({id:secondaryRef,name:"Synthetic category"});
+    pack.expenseDepartments.push({id:tertiaryRef,name:"Synthetic department"});
+  } else if(type==="MISC_INCOME") {
+    primaryRef="unit-paise-item";
+    if(!pack.miscIncomeItems.some((item:any)=>item.id===primaryRef))pack.miscIncomeItems.push({id:primaryRef,entityVersion:"unit-item-v1",rates:[{id:"unit-paise-rate",academicYear:"2026-27",amount:"2.70",entityVersion:"unit-rate-v1"}]});
+  }
+  const fields=draftFields();
+  fields.setForm({...fields.form,type,primaryRef,secondaryRef,tertiaryRef,academicYear:"2026-27"});
+  const input=(id:string)=>find(render(),node=>node.props?.id===id).props;
+  input("draft-purpose").onChange({target:{value:"Synthetic paise control"}});
+  input("draft-amount").onChange({target:{value:amount}});
+  vi.mocked(observeDraftSave).mockClear();
+  // Reacquire the real handler after editing; f.save captured the earlier form.
+  return find(render(),node=>node.type==="button"&&node.props.children==="Save encrypted draft").props.onClick;
+}
+
+it.each(["2.675","0.001"])("Native paise refuses %s with valid fee references before storage",async amount=>{
+  const f=await draftOperationFixture();
+  try {
+    const save=nativePaiseSave(f,"FEE_PAYMENT",amount);
+    // A regression accepting the invalid input must fail assertions, not hang.
+    f.putDone.resolve();await f.own(save());
+    expect(f.store.writes).toEqual([]);expect(f.store.rows).toEqual([]);
+    const notice=find(render(),node=>node.props?.id==="native-app-notice");
+    expect(notice.props.children[0]).toBe("Enter a valid positive amount.");
+    expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"],["DRAFT_SAVE_VALIDATION_AMOUNT"]]);
+    expect(draftFields().form.amount).toBe(amount);
+  }finally{await f.cleanup();}
+});
+
+it.each([
+  ["FEE_PAYMENT","2.67",267],
+  ["EXPENSE_DRAFT","9999999.99",999999999],
+] as const)("Native paise stores exact %s decimal %s without local/payload divergence",async(type,amount,paise)=>{
+  const f=await draftOperationFixture();
+  try {
+    const save=nativePaiseSave(f,type,amount);f.putDone.resolve();await f.own(save());
+    expect(f.store.writes).toHaveLength(1);expect(f.store.rows).toHaveLength(1);
+    const stored=f.store.rows[0];expect(stored.type).toBe(type);expect(stored.amountPaise).toBe(paise);
+    expect(Number.isSafeInteger(stored.amountPaise)).toBe(true);
+    if(type==="FEE_PAYMENT")expect(stored.payload.amountPaid).toBe("2.67");
+    else expect(stored.payload).toMatchObject({grossAmount:"9999999.99",netAmount:"9999999.99",taxAmount:"0.00",deductionAmount:"0.00"});
+    expect(f.store.writeOwners).toEqual([f.old]);
+  }finally{await f.cleanup();}
+});
+
+it("Native paise requires exact misc rate equality and preserves a committed amount on mismatch",async()=>{
+  const f=await draftOperationFixture();
+  try {
+    let save=nativePaiseSave(f,"MISC_INCOME","2.7");f.putDone.resolve();await f.own(save());
+    expect(f.store.writes).toHaveLength(1);expect(f.store.rows).toHaveLength(1);
+    const stored=f.store.rows[0];expect(stored.amountPaise).toBe(270);
+    expect(stored.payload.lines).toEqual([{itemId:"unit-paise-item",expectedRateId:"unit-paise-rate",expectedRateVersion:"unit-rate-v1",quantity:1,discountAmount:"0.00"}]);
+    save=nativePaiseSave(f,"MISC_INCOME","2.71");await f.own(save());
+    expect(f.store.writes).toHaveLength(1);expect(f.store.rows).toEqual([stored]);
+    expect(f.store.rows[0].amountPaise).toBe(270);
+    const notice=find(render(),node=>node.props?.id==="native-app-notice");
+    expect(notice.props.children[0]).toBe("Use the current configured rate of ₹2.70 for this offline draft.");
+    expect(draftFields().form.amount).toBe("2.71");
+  }finally{await f.cleanup();}
+});

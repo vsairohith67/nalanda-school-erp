@@ -106,7 +106,7 @@ export function App() {
     try {
       const localDraft = validateDraft(form);
       observedStage = "CONTRACT";
-      const contract = referencePack ? buildDraftContract(form, referencePack) : null;
+      const contract = referencePack ? buildDraftContract(form, referencePack, localDraft.amountPaise) : null;
       if (isNativeRuntime() && !contract) {
         observedStage = "REFERENCE_REQUIRED";
         throw new Error(referenceRequiredNotice);
@@ -372,9 +372,10 @@ export function App() {
 
 type DraftForm = { type: string; summary: string; amount: string; primaryRef: string; secondaryRef: string; tertiaryRef: string; academicYear: string };
 
-function buildDraftContract(form: DraftForm, pack: ReferencePack) {
+function buildDraftContract(form: DraftForm, pack: ReferencePack, amountPaise: number) {
   if (Date.now() >= new Date(pack.hardExpiresAt).getTime()) throw new Error("Reference data expired. Reconnect before saving another draft.");
-  const amount = Number(form.amount).toFixed(2); const date = new Date().toISOString().slice(0, 10);
+  const amount = Math.floor(amountPaise / 100) + "." + String(amountPaise % 100).padStart(2, "0");
+  const date = new Date().toISOString().slice(0, 10);
   if (form.type === "FEE_PAYMENT") {
     const student = pack.students.find((row) => row.admissionNo === form.primaryRef);
     if (!student) throw new Error("Choose a current student reference.");
@@ -387,7 +388,7 @@ function buildDraftContract(form: DraftForm, pack: ReferencePack) {
   }
   const item = pack.miscIncomeItems.find((row) => row.id === form.primaryRef); const rate = item?.rates.find((row) => row.academicYear === form.academicYear); const student = form.secondaryRef ? pack.students.find((row) => row.id === form.secondaryRef) : null;
   if (!item || !rate || !/^\d{4}-\d{2}$/.test(form.academicYear)) throw new Error("Choose a current miscellaneous-income item and academic-year rate.");
-  if (Number(form.amount).toFixed(2) !== Number(rate.amount).toFixed(2)) throw new Error(`Use the current configured rate of ₹${rate.amount} for this offline draft.`);
+  if (amount !== rate.amount.replace(/^0+(?=\d)/, "")) throw new Error(`Use the current configured rate of ₹${rate.amount} for this offline draft.`);
   return { baseEntityVersion: item.entityVersion, payload: { receiptDate: date, academicYear: form.academicYear, studentId: student?.id ?? null, payerName: form.summary.trim(), paymentMethod: "CASH", receivedAccount: "CASH_COUNTER", lines: [{ itemId: item.id, expectedRateId: rate.id, expectedRateVersion: rate.entityVersion, quantity: 1, discountAmount: "0.00" }] } };
 }
 
