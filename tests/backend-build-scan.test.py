@@ -576,4 +576,146 @@ class NativeArchitectureRegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'PRODUCTION_REGISTRATION_CHANGED'):
             self.run_fixture('amd64',{'contract':'NALANDA_BUILD_AUTHORITY_V2','architecture':'amd64'},committed=b'null\n')
 
+class AlpineEventTests(unittest.TestCase):
+    source = 'a' * 40
+    parent = '8ee74aa792235b141bb9d550697d8da68cf3327b'
+    repository = 'vsairohith67/nalanda-school-erp'
+    start = '2026-12-12T14:48:56Z'
+    end = '2026-12-13T14:40:00Z'
+
+    @staticmethod
+    def utc(value):
+        from datetime import datetime
+        return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+    def event(self, updated='2026-12-12T15:00:00Z'):
+        return {
+            'action': 'synchronize', 'number': 28, 'before': self.parent, 'after': self.source,
+            'pull_request': {
+                'number': 28, 'updated_at': updated,
+                'head': {'sha': self.source, 'ref': 'release/recovery-integration-1a',
+                         'repo': {'full_name': self.repository}},
+                'base': {'ref': 'main', 'repo': {'full_name': self.repository}},
+            },
+        }
+
+    def setUp(self):
+        self.now = self.utc('2026-12-12T15:00:10Z')
+
+    def test_exact_synchronize_is_accepted(self):
+        self.assertIsNone(q.check_alpine_event(self.event(), self.source, self.parent, self.now))
+
+    def test_event_and_pull_request_substitutions_are_refused(self):
+        for path, value in (
+            ('action', 'reopened'), ('number', 29), ('pull_request.number', 29),
+            ('before', 'b' * 40), ('after', 'b' * 40), ('pull_request.head.sha', 'b' * 40),
+            ('pull_request.head.ref', 'main'), ('pull_request.base.ref', 'staging'),
+            ('pull_request.head.repo.full_name', 'fork/nalanda-school-erp'),
+            ('pull_request.base.repo.full_name', 'fork/nalanda-school-erp'),
+        ):
+            event = self.event()
+            target = event
+            *keys, last = path.split('.')
+            for key in keys:
+                target = target[key]
+            target[last] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                q.check_alpine_event(event, self.source, self.parent, self.now)
+
+    def test_coordinated_before_and_parent_substitution_is_refused(self):
+        event = self.event()
+        event['before'] = 'c' * 40
+        with self.assertRaises(ValueError):
+            q.check_alpine_event(event, self.source, event['before'], self.now)
+
+    def test_checkout_must_match_the_new_head(self):
+        with self.assertRaises(ValueError):
+            q.check_alpine_event(self.event(), 'd' * 40, self.parent, self.now)
+
+    def test_checkout_requires_one_exact_parent(self):
+        for parent in ('', 'b' * 40, self.parent + ' ' + 'b' * 40, self.parent + '\n' + 'b' * 40):
+            with self.subTest(parent=parent), self.assertRaises(ValueError):
+                q.check_alpine_event(self.event(), self.source, parent, self.now)
+
+    def test_start_inclusive_and_last_second_accepted(self):
+        for when in (self.start, '2026-12-13T14:39:59Z'):
+            with self.subTest(when=when):
+                self.assertIsNone(q.check_alpine_event(self.event(when), self.source,
+                                                       self.parent, self.utc(when)))
+
+    def test_event_time_outside_window_refused_with_current_clock_in_window(self):
+        for when in ('2026-12-12T14:48:55Z', self.end, '2026-12-13T14:40:01Z'):
+            with self.subTest(when=when), self.assertRaises(ValueError):
+                q.check_alpine_event(self.event(when), self.source, self.parent, self.now)
+
+    def test_current_clock_outside_window_refused_with_event_in_window(self):
+        for when in ('2026-12-12T14:48:55Z', self.end, '2026-12-13T14:40:01Z'):
+            with self.subTest(when=when), self.assertRaises(ValueError):
+                q.check_alpine_event(self.event(), self.source, self.parent, self.utc(when))
+
+class AlpineMetadataTests(unittest.TestCase):
+    def metadata(self, arch):
+        pin = q.ALPINE_PINS[arch]
+        oci = 'application/vnd.oci.image.'
+        def desc(kind, digest, size=123):
+            return dict(mediaType=oci+kind, digest=digest, size=size)
+        platform = dict(architecture=arch, os='linux')
+        if arch == 'arm64':
+            platform['variant'] = 'v8'
+        row = dict(desc('manifest.v1+json', pin['manifest']), platform=platform,
+                   annotations={'org.opencontainers.image.revision':q.ALPINE_REVISION})
+        index = dict(schemaVersion=2, mediaType=oci+'index.v1+json', manifests=[row])
+        layers = [desc('layer.v1.tar+gzip', value, 1) for value in pin['layers']]
+        layers[0]['size'] = pin['size'] - 3
+        manifest = dict(schemaVersion=2, mediaType=oci+'manifest.v1+json',
+                        config=desc('config.v1+json', pin['config']), layers=layers)
+        config = dict(architecture=arch, os='linux', rootfs=dict(type='layers', diff_ids=list(pin['layers'])),
+                      config=dict(Cmd=['node'], Entrypoint=['docker-entrypoint.sh'], Env=['NODE_VERSION=24.24.0']))
+        return index, row, manifest, config
+
+    def test_native_metadata_shapes(self):
+        for arch in ['amd64','arm64']:
+            self.assertIsNone(q.alpine_metadata(arch, *self.metadata(arch)))
+
+    def test_layer_and_config_changes_are_refused(self):
+        for mutate in (
+            lambda r,m,c:r.update(digest=q.ALPINE_INDEX),
+            lambda r,m,c:r['platform'].update(variant='v7'),
+            lambda r,m,c:m['config'].update(digest=q.ALPINE_PINS['amd64']['config']),
+            lambda r,m,c:m['layers'].reverse(),
+            lambda r,m,c:m['layers'][0].update(size=1),
+            lambda r,m,c:m['layers'][1].update(urls=['other']),
+            lambda r,m,c:c['rootfs']['diff_ids'].pop(),
+            lambda r,m,c:c['config']['Env'].append('NODE_VERSION=24.21.0'),
+            lambda r,m,c:c['config'].update(Cmd=['other'])
+        ):
+            index,row,manifest,config = self.metadata('arm64')
+            mutate(row,manifest,config)
+            with self.assertRaises(ValueError):
+                q.alpine_metadata('arm64',index,row,manifest,config)
+
+    def test_dispatch_and_retry_stop_before_acquisition(self):
+        for name, value in [('GITHUB_EVENT_NAME','workflow_dispatch'),('GITHUB_RUN_ATTEMPT','2'),
+                            ('GITHUB_WORKFLOW_REF','other'),('BASE_CANDIDATE_ID','other')]:
+            env = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_RUN_ATTEMPT='1', BASE_CANDIDATE_ID='official-node-alpine324',
+                       GITHUB_WORKFLOW_REF='vsairohith67/nalanda-school-erp/.github/workflows/portable-staging-foundation.yml@refs/pull/28/merge')
+            env[name] = value
+            with patch.dict(q.os.environ, env, clear=True), patch.object(q.subprocess,'check_output') as git, self.assertRaises(ValueError):
+                q.alpine_assessment('a'*40, 'amd64')
+            git.assert_not_called()
+
+    def test_separate_command_never_falls_back_to_product(self):
+        with patch.object(q,'inspect_runtime_base',return_value=1) as inspect, patch.object(q,'run') as product:
+            self.assertEqual(q.main(['--assess-node-24-24']), 1)
+            inspect.assert_called_once_with(replacement=True)
+            product.assert_not_called()
+
+    def test_assessment_requires_identified_first_event(self):
+        workflow=Path('.github/workflows/portable-staging-foundation.yml').read_text()
+        self.assertEqual(workflow.count('python3 scripts/portable/backend-build-scan.py --assess-node-24-24'),1)
+        self.assertIn("github.event.before == '"+q.ALPINE_PARENT+"'",workflow)
+        self.assertIn("github.run_attempt == '1'",workflow)
+        self.assertIn('if: ' + '$' + '{{ false }}',workflow)
+
+
 if __name__=='__main__':unittest.main()

@@ -429,7 +429,108 @@ def private_process(root, summary, unsettled):
         return child.returncode, raw_out
     return process
 
-def inspect_runtime_base():
+# One PR #28 synchronization, two serial native runners. This only permits
+# collection for a replacement base, never production admission.
+ALPINE_PARENT = '8ee74aa792235b141bb9d550697d8da68cf3327b'
+ALPINE_REVISION = 'b2c4882ec26580c99b471818debd76e04aac40d7'
+ALPINE_INDEX = 'sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0'
+# docker-library/repo-info@9beca99a969fc48464aa75aa5673c42e6585ccd4
+# repos/node/remote/24.24.0-alpine3.24.md. Hash the raw index before reading
+# descriptor sizes, annotations and platform from it. Each manifest binds the
+# complete config descriptor and ordered layers. Check their independent pins.
+ALPINE_PINS = {
+    'amd64': {
+        'manifest': 'sha256:87993125b8cd7eb49d7e75b257f0070f652111199a624f561e199f742eb21e6d',
+        'config': 'sha256:e546d7a4116c34aab4b34a313f6ab68c7613bef224c7586a47cc28d4e4eeffef',
+        'layers': [
+            'sha256:881fc932939efef04ca120ad44bbd2c0917851eb247aa4995428afb1e80ede17',
+            'sha256:cb240a5c2bcc38ee2bc84345b99965e9abb85ec2cb0070a219f2431bc5c6a454',
+            'sha256:24c35b5832d4de01d1cf8bad3107c50318e0269e4cbc5fb1043c7b0e0c751f9b',
+            'sha256:662a526c04d047c742d82b327c67033205a5c38fb625e0868908a3eb450b242a'
+        ],
+        'size': 62783645
+    },
+    'arm64': {
+        'manifest': 'sha256:8c42875c7374d6b5269389f7737e7e5cd77638ab644d321a43a7cdf778f91fcd',
+        'config': 'sha256:51bc36933b51969e1ba1fa472f5bdbec145d30df347b7482a6dc589f8c768797',
+        'layers': [
+            'sha256:b90627b8f4292fd3cb63f0f27f0b11c37f04ba88ef3b78d4948ea0ace18c85e9',
+            'sha256:7688444275816f6b9dc5677d4dbd368411b716c4c8e299333f4cfa916ecd815f',
+            'sha256:f50a2d2bd4532c9a72c865d217627fd8b8fd34b2700c69ecec5522fbde2ba50d',
+            'sha256:99ab1ada7acf7dd296bc84a4ec753db3c1183d2e712d832f6848fc9bb76020fd'
+        ],
+        'size': 62404563
+    }
+}
+
+
+def check_alpine_event(event, source, parent, now):
+    pr = event.get('pull_request', {})
+    head, base = pr.get('head', {}), pr.get('base', {})
+    repo = 'vsairohith67/nalanda-school-erp'
+    check(event.get('action') == 'synchronize' and event.get('number') == pr.get('number') == 28
+          and parent == event.get('before') == ALPINE_PARENT and source != parent
+          and re.fullmatch('[a-f0-9]{40}', source) and event.get('after') == head.get('sha') == source
+          and head.get('ref') == 'release/recovery-integration-1a' and base.get('ref') == 'main'
+          and head.get('repo', {}).get('full_name') == base.get('repo', {}).get('full_name') == repo,
+          'BASE_CANDIDATE_EVENT_IDENTITY')
+    when = pr.get('updated_at')
+    check(isinstance(when, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z', when),
+          'BASE_CANDIDATE_EVENT_TIME')
+    start = dt.datetime(2026, 12, 12, 14, 48, 56, tzinfo=dt.timezone.utc)
+    end = dt.datetime(2026, 12, 13, 14, 40, tzinfo=dt.timezone.utc)
+    check(start <= dt.datetime.fromisoformat(when.replace('Z', '+00:00')) <= now < end,
+          'BASE_CANDIDATE_EVENT_OUTSIDE_WINDOW')
+
+
+def alpine_assessment(source, arch):
+    check(os.getenv('GITHUB_EVENT_NAME') == 'pull_request' and os.getenv('GITHUB_RUN_ATTEMPT') == '1'
+          and os.getenv('BASE_CANDIDATE_ID') == 'official-node-alpine324'
+          and os.getenv('GITHUB_WORKFLOW_REF', '').startswith(
+              'vsairohith67/nalanda-school-erp/.github/workflows/portable-staging-foundation.yml@refs/pull/28/'),
+          'BASE_CANDIDATE_EVENT_REQUIRED')
+    parent = subprocess.check_output(['git', 'show', '-s', '--format=%P', source]).decode().strip()
+    check_alpine_event(read_json(Path(os.environ['GITHUB_EVENT_PATH'])), source, parent, dt.datetime.now(dt.timezone.utc))
+    paths = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', parent, source]).decode()
+    check(set(paths.rstrip('\0').split('\0')) == {
+        'scripts/portable/backend-build-scan.py', 'tests/backend-build-scan.test.py',
+        'config/recovery-integration-source-delta.json', '.github/workflows/portable-staging-foundation.yml'
+    }, 'BASE_CANDIDATE_AUTHORITY_INVALID')
+    check(arch in ALPINE_PINS, 'BASE_CANDIDATE_PLATFORM_MISSING')
+    return dict(id='node-24.24.0-alpine3.24', indexDigest=ALPINE_INDEX, nodeVersion='24.24.0',
+                nodePath='usr/local/bin/node', defaultUser='', entrypoint=['docker-entrypoint.sh'],
+                sourceGitCommit=ALPINE_REVISION,
+                sourceDockerfileSha256='ad47d19dc4df3784814cba57c7ec762b426d46d175595153046f568991cf3992')
+
+
+def alpine_metadata(arch, index, selected, manifest, config):
+    pin = ALPINE_PINS[arch]
+    oci = 'application/vnd.oci.image.'
+    check(index.get('mediaType') == oci + 'index.v1+json' and index.get('schemaVersion') == 2
+          and manifest.get('schemaVersion') == 2 and manifest.get('mediaType') == oci + 'manifest.v1+json',
+          'BASE_METADATA_TYPE')
+    variant = 'v8' if arch == 'arm64' else ''
+    check(selected['platform'].get('variant', '') == variant and config.get('variant', variant) == variant,
+          'BASE_PLATFORM_VARIANT')
+    layers = manifest['layers']
+    check(len(layers) == len(pin['layers']) and sum(d['size'] for d in layers) == pin['size'],
+          'BASE_LAYER_TOTAL')
+    for row, expected, kind in [(selected, pin['manifest'], 'manifest.v1+json'),
+                                (manifest['config'], pin['config'], 'config.v1+json')] + [
+                                    (d, value, 'layer.v1.tar+gzip') for d, value in zip(layers, pin['layers'])]:
+        check(row.get('digest') == expected and row.get('mediaType') == oci + kind
+              and type(row.get('size')) is int and row['size'] > 0 and 'urls' not in row and 'data' not in row,
+              'BASE_DESCRIPTOR_PIN')
+    settings = config['config']
+    check(settings.get('Cmd') == ['node'] and
+          [item for item in settings['Env'] if item.partition('=')[0] == 'NODE_VERSION'] == ['NODE_VERSION=24.24.0'],
+          'BASE_CANDIDATE_CONFIG_SUBSTITUTED')
+    rootfs = config['rootfs']
+    check(rootfs['type'] == 'layers' and len(rootfs['diff_ids']) == len(layers)
+          and all(DIGEST.fullmatch(value) for value in rootfs['diff_ids']), 'BASE_ROOTFS_INVALID')
+
+
+def inspect_runtime_base(*, replacement=False):
     source, arch = os.getenv('EXPECTED_SHA', ''), os.getenv('TARGET_ARCHITECTURE', '')
     check(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getenv('RUNNER_OS') == 'Linux' and os.getenv('GITHUB_REPOSITORY') == 'vsairohith67/nalanda-school-erp' and os.getenv('PORTABLE_CI_EXCEPTION') == 'OWNER_AUTHORIZED', 'EPHEMERAL_EXACT_HEAD_CI_REQUIRED')
     check(not os.getenv('DOCKER_HOST') and not os.getenv('DOCKER_CONTEXT') and platform.system() == 'Linux' and os.getuid() != 0, 'HOST_UNSAFE')
@@ -437,7 +538,7 @@ def inspect_runtime_base():
     run_id, attempt, job = os.getenv('GITHUB_RUN_ID', ''), os.getenv('GITHUB_RUN_ATTEMPT', ''), os.getenv('GITHUB_JOB', '')
     check(run_id.isdigit() and attempt.isdigit() and job == 'backend-build-scan', 'RUN_IDENTITY_REQUIRED')
     check(subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source and not subprocess.check_output(['git','status','--porcelain']), 'COMMITTED_CLEAN_SOURCE_REQUIRED')
-    candidate = selected_base_candidate(source, arch)
+    candidate = alpine_assessment(source, arch) if replacement else selected_base_candidate(source, arch)
     parent = Path(os.environ['RUNNER_TEMP']).resolve()
     check(parent.is_dir() and shutil.disk_usage(parent).free >= 6 * 1024**3, 'RUNNER_DISK_CAPACITY_MISSING')
     identity = dict(classification=CLASSIFICATION, source=source, architecture=arch, runId=run_id, attempt=attempt, job=job)
@@ -461,8 +562,15 @@ def inspect_runtime_base():
         for name in ('Dockerfile','.dockerignore','pnpm-lock.yaml','package.json','pnpm-workspace.yaml','config/synthetic-build-trust.json','config/backend-build-scan-tools.json'):
             summary['inputs'][name] = sha(Path(name).read_bytes())
         if candidate:
-            summary['inputs']['config/runtime-base-candidates.json'] = candidate['configSha256']
-            vendor_source = request('https://raw.githubusercontent.com/nodejs/docker-node/93a7bafc324a85ac1ee461604cff87cffacb6d7a/24/alpine3.24/Dockerfile', 262144)
+            if replacement:
+                summary['inputs']['scripts/portable/backend-build-scan.py'] = sha(Path(__file__).read_bytes())
+                summary['previousAssessment'] = 'HISTORICAL_REFUSAL_PRESERVED'
+                summary['binarySourceAssociation'] = 'UNVERIFIED'
+                revision = ALPINE_REVISION
+            else:
+                summary['inputs']['config/runtime-base-candidates.json'] = candidate['configSha256']
+                revision = '93a7bafc324a85ac1ee461604cff87cffacb6d7a'
+            vendor_source = request('https://raw.githubusercontent.com/nodejs/docker-node/'+revision+'/24/alpine3.24/Dockerfile', 262144)
             check(sha(vendor_source) == candidate['sourceDockerfileSha256'], 'BASE_VENDOR_SOURCE_SUBSTITUTED')
             write(root/'vendor-Dockerfile',vendor_source)
             summary['vendorSourceSha256'] = sha(vendor_source)
@@ -483,19 +591,30 @@ def inspect_runtime_base():
         index_bytes=request(registry+'manifests/'+summary['inputIndex'],headers=headers)
         check('sha256:'+sha(index_bytes)==summary['inputIndex'],'INDEX_SUBSTITUTED')
         write(root/'vendor-index.json',index_bytes)
-        selected=select_platform(json.loads(index_bytes),arch)
+        index = json.loads(index_bytes)
+        selected = select_platform(index, arch)
         if candidate:
-            check(selected == candidate['platforms'][arch]['manifest'] and selected.get('annotations',{}).get('org.opencontainers.image.revision') == candidate['sourceGitCommit'], 'BASE_VENDOR_PLATFORM_SUBSTITUTED')
+            check(selected.get('annotations',{}).get('org.opencontainers.image.revision') == candidate['sourceGitCommit'], 'BASE_VENDOR_PLATFORM_SUBSTITUTED')
+            if replacement:
+                check(selected['digest'] == ALPINE_PINS[arch]['manifest'], 'BASE_VENDOR_PLATFORM_SUBSTITUTED')
+            else:
+                check(selected == candidate['platforms'][arch]['manifest'], 'BASE_VENDOR_PLATFORM_SUBSTITUTED')
         manifest_bytes=request(registry+'manifests/'+selected['digest'],headers=headers);descriptor(manifest_bytes,selected)
         manifest=json.loads(manifest_bytes)
         layout=root/'base-oci';(layout/'blobs'/'sha256').mkdir(parents=True,mode=0o700)
         write(layout/'blobs'/'sha256'/selected['digest'][7:],manifest_bytes)
         check(isinstance(manifest.get('layers'),list) and 0<len(manifest['layers'])<100 and sum(d['size'] for d in manifest['layers'])<MAX_IMAGE,'LAYER_SET_INVALID')
+        if replacement:
+            check(manifest['config']['digest'] == ALPINE_PINS[arch]['config'], 'BASE_CANDIDATE_CONFIG_SUBSTITUTED')
         config_data=request(registry+'blobs/'+manifest['config']['digest'],headers=headers);descriptor(config_data,manifest['config'])
         config=json.loads(config_data)
         check(config.get('os')=='linux' and config.get('architecture')==arch,'BASE_CONFIG_INVALID')
         if candidate:
-            check(manifest['config'] == candidate['platforms'][arch]['config'] and config.get('config',{}).get('User','') == candidate['defaultUser'] and config['config'].get('Entrypoint') == candidate['entrypoint'] and 'NODE_VERSION='+candidate['nodeVersion'] in config['config'].get('Env',[]), 'BASE_CANDIDATE_CONFIG_SUBSTITUTED')
+            if replacement:
+                alpine_metadata(arch, index, selected, manifest, config)
+            else:
+                check(manifest['config'] == candidate['platforms'][arch]['config'], 'BASE_CANDIDATE_CONFIG_SUBSTITUTED')
+            check(config.get('config',{}).get('User','') == candidate['defaultUser'] and config['config'].get('Entrypoint') == candidate['entrypoint'] and 'NODE_VERSION='+candidate['nodeVersion'] in config['config'].get('Env',[]), 'BASE_CANDIDATE_CONFIG_SUBSTITUTED')
         else:
             check(config.get('config',{}).get('User') in ('65532','65532:65532'),'BASE_CONFIG_INVALID')
         write(layout/'blobs'/'sha256'/manifest['config']['digest'][7:],config_data)
@@ -570,6 +689,9 @@ def inspect_runtime_base():
         summary['findings']=project_findings(public_rows)
         summary['unpublishedFindingCount']=len(blocked)-len(public_rows)
         finish_input_inspection(summary, blocked)
+        if replacement and not blocked:
+            # The corrected upstream source alone cannot prove the installed binary.
+            summary['boundary'] = 'NODE_BINARY_SOURCE_ASSOCIATION_AND_LIBRARY_COVERAGE_REQUIRED'
     except Exception as error:
         code=str(error)
         summary['failure']=code if re.fullmatch(r'[A-Z][A-Z0-9_]{3,90}',code) else 'INPUT_OR_TOOL_PROCESS_FAILED'
@@ -727,6 +849,8 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ['--retain-prior-block']:
         return retain_prior_blocked_base()
+    if args == ['--assess-node-24-24']:
+        return inspect_runtime_base(replacement=True)
     if args == ['--base-only']:
         return inspect_runtime_base()
     if args == ['--acquire-materials']:
