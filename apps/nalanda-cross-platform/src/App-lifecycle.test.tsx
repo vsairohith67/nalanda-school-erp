@@ -2,14 +2,14 @@ import {it,expect,vi,beforeEach} from "vitest";
 // UNIT_OR_CONTRACT: real App closures; React scheduling, DOM and vault IO doubled.
 const h=vi.hoisted(()=>({states:[] as any[],refs:[] as any[],effects:[] as any[],s:0,r:0,e:0,visibility:()=>{},sessions:[] as any[]}));
 vi.mock("react",async original=>({...await original<typeof import("react")>(),useState:(initial:any)=>{const i=h.s++;if(!(i in h.states))h.states[i]=typeof initial==="function"?initial():initial;return [h.states[i],(v:any)=>{h.states[i]=typeof v==="function"?v(h.states[i]):v;}];},useRef:(initial:any)=>{const i=h.r++;return h.refs[i]??(h.refs[i]={current:initial});},useMemo:(f:any)=>f(),useEffect:(f:any)=>{h.effects[h.e++]=f;}}));
-vi.mock("./native",()=>({observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:async()=>{},recordDiagnostic:async()=>{}}));
+vi.mock("./native",()=>({observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:vi.fn(async()=>{}),recordDiagnostic:async()=>{}}));
 vi.mock("./auth",()=>({APP_VERSION:"0.1.0",invalidateNativeCredentialWork:async()=>{},nativeCredentialGeneration:()=>0}));
 vi.mock("./offline-adapter",()=>({NativeOfflineStorageAdapter:class{drafts={list:async()=>[]};references={current:async()=>null};referenceCommit={read:async()=>null};}}));
 import {App} from "./App";
-import {observeDraftSave} from "./native";
+import {observeDraftSave,resetLocalCache} from "./native";
 function render(){h.s=h.r=h.e=0;const tree=App();h.effects[1]();return tree;}
 function find(tree:any,predicate:(x:any)=>boolean):any{if(!tree||typeof tree!=="object")return; if(predicate(tree))return tree;for(const child of [tree.props?.children].flat(Infinity)){const found=find(child,predicate);if(found)return found;}}
-beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
+beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];vi.mocked(resetLocalCache).mockReset().mockResolvedValue(undefined);vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
 it("wipe detaches the old vault before background and a subsequent App unlock uses a new session",async()=>{
  const old={initialize:async()=>{},getSecureJson:async()=>null,deviceId:async()=>"device",wipe:vi.fn(async()=>{}),lock:vi.fn(async()=>{throw Error("STALE_WIPED_VAULT");})};
  const fresh={...old,lock:vi.fn(async()=>{})};h.sessions=[old,fresh];
@@ -99,6 +99,12 @@ it("Native draft reset keeps a rejected wipe locked and blocks a replacement ses
     await editBeforeReset(wipe);
     await resetSection().props.wipe("ERASE LOCAL DRAFTS");
     expect(wipe).toHaveBeenCalledOnce();
+    expectResetCard("failed", failure.message);
+    expect(vi.mocked(resetLocalCache)).not.toHaveBeenCalled();
+    (document as any).visibilityState = "hidden"; h.visibility();
+    await Promise.resolve(); await Promise.resolve();
+    expectResetCard("failed", failure.message);
+    (document as any).visibilityState = "visible";
     await expect(render().props.onUnlock("2".repeat(8))).rejects.toBe(failure);
     expect(h.sessions).toHaveLength(1);
     expect(find(render(), node => node.props?.id === "draft-purpose")).toBeUndefined();
@@ -150,4 +156,100 @@ it("Draft refusal placement keeps validation ahead of reference checks and outsi
     expect(find(find(screen, node => node.props?.className === "panel draft-panel"), notice)).toBeUndefined();
     expect(vi.mocked(observeDraftSave).mock.calls).toEqual([["DRAFT_SAVE_ENTERED"], ["DRAFT_SAVE_VALIDATION_AMOUNT"]]);
   } finally { vi.unstubAllGlobals(); }
+});
+
+
+// UNIT/CONTRACT: inspect the actual LockScreen response from the real App closure.
+// React scheduling, storage and platform events remain the existing synthetic doubles.
+const resetFailureText = "Local reset did not finish. Close the app and contact the owner before unlocking again.";
+function expectResetCard(state: "pending" | "failed", rawFailure?: string) {
+  const locked = render();
+  expect(typeof locked.type).toBe("function");
+  const screen = locked.type(locked.props);
+  expect(locked.props.resetPending).toBe(state === "pending");
+  expect(locked.props.resetFailed).toBe(state === "failed");
+  const message = state === "pending" ? "Resetting local data…" : resetFailureText;
+  const role = state === "pending" ? "status" : "alert";
+  expect(find(screen, node => node.props?.role === role)?.props.children).toBe(message);
+  expect(find(screen, node => node.type === "input")).toBeUndefined();
+  expect(find(screen, node => node.type === "button")).toBeUndefined();
+  expect(find(screen, node => node.props?.id === "draft-purpose")).toBeUndefined();
+  if (rawFailure) expect(JSON.stringify(screen)).not.toContain(rawFailure);
+  return locked;
+}
+function resetGate() {
+  let resolve!: () => void, reject!: (reason: unknown) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = () => done(); reject = fail; });
+  return { promise, resolve, reject };
+}
+
+it("RESET_ALERT: cache rejection shows a fixed pre-PIN alert and preserves the original unlock barrier", async () => {
+  const cacheEntered = resetGate(), cacheDone = resetGate();
+  let pending: Promise<void> | undefined;
+  try {
+    const failure = new Error("UNIT_ONLY_PRIVATE_CACHE_FAILURE /unit-only/private-cache");
+    vi.mocked(resetLocalCache).mockImplementationOnce(() => { cacheEntered.resolve(); return cacheDone.promise; });
+    const wipe = vi.fn(async () => {});
+    await editBeforeReset(wipe);
+    pending = resetSection().props.wipe("ERASE LOCAL DRAFTS");
+    await cacheEntered.promise;
+    expectResetCard("pending");
+    // The background lock is dispatched before the original reset rejects.
+    (document as any).visibilityState = "hidden"; h.visibility();
+    await Promise.resolve(); await Promise.resolve();
+    cacheDone.reject(failure); await pending;
+    await Promise.resolve(); await Promise.resolve();
+    expect(wipe).toHaveBeenCalledOnce();
+    expect(vi.mocked(resetLocalCache)).toHaveBeenCalledExactlyOnceWith("ERASE LOCAL DRAFTS");
+    expectResetCard("failed", failure.message);
+    (document as any).visibilityState = "visible";
+    await expect(render().props.onUnlock("2".repeat(8))).rejects.toBe(failure);
+    expect(h.sessions).toHaveLength(1);
+    expectResetCard("failed", failure.message);
+  } finally {
+    (document as any).visibilityState = "visible";
+    cacheDone.resolve(); await pending?.catch(() => undefined);
+    vi.unstubAllGlobals();
+  }
+});
+
+it("RESET_ALERT: both wipe stages keep the pending card through background and success restores normal unlock", async () => {
+  const vaultEntered = resetGate(), vaultDone = resetGate();
+  const cacheEntered = resetGate(), cacheDone = resetGate();
+  let pending: Promise<void> | undefined;
+  try {
+    const wipe = vi.fn(() => { vaultEntered.resolve(); return vaultDone.promise; });
+    vi.mocked(resetLocalCache).mockImplementationOnce(() => { cacheEntered.resolve(); return cacheDone.promise; });
+    await editBeforeReset(wipe);
+    pending = resetSection().props.wipe("ERASE LOCAL DRAFTS");
+    await vaultEntered.promise;
+    expectResetCard("pending");
+    expect(vi.mocked(resetLocalCache)).not.toHaveBeenCalled();
+    (document as any).visibilityState = "hidden"; h.visibility();
+    await Promise.resolve(); await Promise.resolve();
+    expectResetCard("pending");
+    expect(h.sessions).toHaveLength(1);
+    vaultDone.resolve(); await cacheEntered.promise;
+    expect(wipe).toHaveBeenCalledOnce();
+    expect(vi.mocked(resetLocalCache)).toHaveBeenCalledExactlyOnceWith("ERASE LOCAL DRAFTS");
+    expectResetCard("pending");
+    (document as any).visibilityState = "visible";
+    cacheDone.resolve(); await pending;
+    await Promise.resolve(); await Promise.resolve();
+    const locked = render(), screen = locked.type(locked.props);
+    expect(locked.props.resetPending).toBe(false);
+    expect(locked.props.resetFailed).toBe(false);
+    expect(find(screen, node => node.type === "input" && node.props.type === "password")).toBeDefined();
+    expect(find(screen, node => node.type === "button" && node.props.children?.some?.((part: unknown) => part === "Unlock app"))).toBeDefined();
+    expect(find(screen, node => node.props?.role === "alert")).toBeUndefined();
+    expect(find(screen, node => node.props?.children === "Resetting local data…")).toBeUndefined();
+    expect(h.sessions).toHaveLength(1);
+  } finally {
+    // Release owned synthetic work even when the old implementation fails an
+    // assertion; no late state mutation may spill into the next case.
+    (document as any).visibilityState = "visible";
+    vaultDone.resolve(); cacheDone.resolve();
+    await pending?.catch(() => undefined);
+    vi.unstubAllGlobals();
+  }
 });

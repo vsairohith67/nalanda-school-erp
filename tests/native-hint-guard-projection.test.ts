@@ -61,7 +61,7 @@ function privateFree(s: ReturnType<typeof fixture>) {
 }
 
 it("HINT-GUARD projects only known request-bound native refusal categories", () => {
-  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION", "REQUEST_MODE", "ROOT_LOOKUP", "ROOT_MISSING", "ROOT_PACKAGE_LOOKUP", "ROOT_PACKAGE_MISSING", "ROOT_PACKAGE_COMPARISON", "ROOT_PACKAGE_MISMATCH", "IME_WINDOWS", "IME_WINDOW_SCOPE", "IME_APP_AUTHORITY", "IME_OTHER_WINDOW", "IME_AMBIGUOUS"];
+  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION", "REQUEST_MODE", "ROOT_LOOKUP", "ROOT_MISSING", "ROOT_PACKAGE_LOOKUP", "ROOT_PACKAGE_MISSING", "ROOT_PACKAGE_COMPARISON", "ROOT_PACKAGE_MISMATCH", "IME_WINDOWS", "IME_WINDOW_SCOPE", "IME_APP_AUTHORITY", "IME_OTHER_WINDOW", "IME_AMBIGUOUS", "TREE_WINDOW_LIST", "TREE_WINDOW_SCOPE", "TREE_WINDOW_FOCUS", "TREE_WINDOW_MISSING", "TREE_WINDOW_REFRESH"];
   expect([...nativeHintGuards]).toEqual(expected);
   for (const guard of expected) expect(projectNativeHintRefusal(refusedFrame(guard), nonce)).toBe(guard);
 });
@@ -310,9 +310,98 @@ it("F-IME Java source restricts the probe to the unique current app and touchabl
     expect(method).toContain(check);
   }
   expect(method).not.toMatch(/getTitle|getChild|getText|getHintText|getContentDescription|getRootInActiveWindow|putString|injectInputEvent|executeShellCommand|sleep\(/);
-  const branch=java.slice(java.indexOf("if (imeRequest)"),java.indexOf("root = automation.getRootInActiveWindow()"));
+  const end=java.indexOf("root = foregroundRoot(automation);");
+  expect(end).toBeGreaterThan(java.indexOf("if (imeRequest)"));
+  const branch=java.slice(java.indexOf("if (imeRequest)"),end);
   expect(branch).toContain("draftIme(automation)");expect(branch).toContain("return;");
   expect(branch).not.toMatch(/getText|getTitle|getChild|nps_payload|node\(/);
   const host=readFileSync("apps/nalanda-cross-platform/tests/native/execute.ts","utf8");
   expect(host).toContain("a.captureTreeUsing(()=>hintReader!.capture(),field=>hintReader!.draftIme(field))");
 });
+
+// The framework calls remain a hosted Android check. Locally verify the request
+// boundary and the real adapter response to exact fake helper frames.
+function rootSource(){
+  return readFileSync("apps/nalanda-cross-platform/tests/native/android-hint-reader/SnapshotInstrumentation.java","utf8");
+}
+function inOrder(source:string,steps:string[]){
+  let cursor=0;
+  for(const step of steps){
+    const at=source.indexOf(step,cursor);
+    expect(at,step).toBeGreaterThanOrEqual(cursor);
+    cursor=at+step.length;
+  }
+}
+it("ROOT-READY binds one root to one active focused app on the default display",()=>{
+  const java=rootSource();
+  const method=java.slice(java.indexOf("private AccessibilityNodeInfo foregroundRoot("),java.indexOf("private void requireProductRoot("));
+  inOrder(method,[
+    "require(automation.clearCache())","windows = automation.getWindows()",
+    "windows != null && !windows.isEmpty() && windows.size() <= 64",
+    "for (AccessibilityWindowInfo row : windows)","row != null && row.getDisplayId() == Display.DEFAULT_DISPLAY",
+    "row.getId() >= 0 && seen.add(row.getId())","if (!row.isActive() && !row.isFocused()) continue;",
+    "selected == null && row.isActive() && row.isFocused()","row.getType() == AccessibilityWindowInfo.TYPE_APPLICATION",
+    "selected = row;","require(selected != null);","windowId = selected.getId();",
+    "return selected.getRoot(0);","finally","row.recycle()",
+  ]);
+  expect(method.match(/\.getWindows\(/g)).toHaveLength(1);
+  expect(method.match(/\.getRoot\(/g)).toHaveLength(1);
+  expect(java).not.toContain("getRootInActiveWindow(");
+  expect(method).not.toMatch(/getTitle|getChild|getText|getHintText|getContentDescription|putString|injectInputEvent|executeShellCommand|sleep\(|catch\s*\(/);
+});
+it("ROOT-READY rechecks current foreground identity before the unchanged bounded hierarchy",()=>{
+  const java=rootSource();
+  const run=java.slice(java.indexOf("public void onStart()"),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
+  inOrder(run,[
+    "automation.waitForIdle(1000, 10000)","if (imeRequest)","return;",
+    "root = foregroundRoot(automation);","requireProductRoot(root);","require(root.getWindowId() == windowId);",
+    "require(automation.clearCache());","window = root.getWindow();","window != null && window.getId() == windowId",
+    "window.getDisplayId() == Display.DEFAULT_DISPLAY","window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION",
+    "window.isActive() && window.isFocused()","window.getBoundsInScreen(visibleBounds)",
+    "visibleBounds.intersect(0, 0, size.x, size.y)","require(root.isVisibleToUser());","node(xml, root, false, true, 0);",
+    "bytes.length > 0 && bytes.length <= LIMIT","finally","window.recycle()","root.recycle()",
+  ]);
+  expect(run.match(/foregroundRoot\(/g)).toHaveLength(1);
+  expect(run.match(/root\.getWindow\(/g)).toHaveLength(1);
+  expect(java).toContain("boolean product = PRODUCT.contentEquals(owner)");
+  expect(java).toContain("require(PRODUCT.contentEquals(item.getPackageName()) && item.getWindowId() == windowId)");
+});
+it("ROOT-READY stops A on window authority refusal with no retry key or private output",async()=>{
+  for(const tag of ["TREE_WINDOW_LIST","TREE_WINDOW_SCOPE","TREE_WINDOW_FOCUS","TREE_WINDOW_MISSING","ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_MISMATCH","TREE_WINDOW_REFRESH","WINDOW_OWNERSHIP","ROOT_VISIBILITY"]){
+    const s=fixture({instrument:request=>refusedFrame(tag,request)});
+    const a=new Android("synthetic-adb","emulator-5580",process.cwd());
+    a.captureTreeUsing(()=>s.reader.capture());a.beginScenario();
+    const unexpected=vi.fn(async()=>{throw Error("UNEXPECTED_ANDROID_ACTION");});a.run=unexpected;
+    const failure=await a.locked().then(()=>{throw Error("UNEXPECTED_LOCKED_PASS");},error=>a.failure(error));
+    expect(failure).toMatchObject({predicate:"UI_TREE_NATIVE_HINT_CAPTURE",kind:"UI_ACQUISITION",cause:refusal,
+      context:["STATE_LOCKED_WAIT","UI_TREE","UI_TREE_NATIVE_HINT_CAPTURE"],successfulTrees:0,negativePredicateObservations:0});
+    expect(s.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard:tag});
+    expect(s.reader.state.remote).toBe("UNKNOWN");expect(s.reader.state.captures).toBe(0);
+    expect(s.run).toHaveBeenCalledTimes(1);expect(unexpected).not.toHaveBeenCalled();privateFree(s);
+    for(const value of [canary,...s.requests,apkPath,"<hierarchy"])expect(JSON.stringify(failure)).not.toContain(value);
+  }
+},5000);
+it("ROOT-READY refuses payload or identity additions to the fixed window failure",async()=>{
+  for(const extra of ["nps_window","nps_package","nps_payload"]){
+    const s=fixture({instrument:request=>refusedFrame("TREE_WINDOW_SCOPE",request).replace("INSTRUMENTATION_CODE: 0",`INSTRUMENTATION_RESULT: ${extra}=${canary}\nINSTRUMENTATION_CODE: 0`)});
+    await expect(s.reader.capture()).rejects.toThrow(refusal);
+    expect(s.reader.state.captureFailure).toEqual({stage:"BUNDLE",guard:"FINAL_FRAME"});
+    expect(s.run).toHaveBeenCalledTimes(1);privateFree(s);
+  }
+},5000);
+it("ROOT-READY still requires the locked predicate on a settled synthetic tree frame",async()=>{
+  const s=fixture({instrument:request=>passFrame(xml.replace("SYNTHETIC_DISPLAY","Welcome back"),request)});
+  const a=new Android("synthetic-adb","emulator-5580",process.cwd());
+  a.captureTreeUsing(()=>s.reader.capture());a.beginScenario();
+  const unexpected=vi.fn(async()=>{throw Error("UNEXPECTED_ANDROID_ACTION");});a.run=unexpected;
+  await expect(a.locked()).resolves.toHaveLength(1);
+  expect(s.reader.state).toMatchObject({remote:"SETTLED",captures:1});
+  expect(s.reader.state.captureFailure).toBeUndefined();expect(s.requests).toHaveLength(1);
+  expect(s.run).toHaveBeenCalledTimes(5);expect(unexpected).not.toHaveBeenCalled();privateFree(s);
+  const exposed=xml.replace("/></hierarchy>",'>'+xml.slice("<hierarchy>".length,-"</hierarchy>".length).replace("SYNTHETIC_DISPLAY","Recent drafts")+'</node></hierarchy>').replace("SYNTHETIC_DISPLAY","Welcome back");
+  const leak=fixture({instrument:request=>passFrame(exposed,request)});
+  const locked=new Android("synthetic-adb","emulator-5580",process.cwd());
+  locked.captureTreeUsing(()=>leak.reader.capture());locked.beginScenario();locked.run=unexpected;
+  await expect(locked.locked()).rejects.toMatchObject({message:"ANDROID_LOCKED_CONTENT_LEAK"});
+  expect(leak.reader.state.captures).toBe(1);expect(unexpected).not.toHaveBeenCalled();privateFree(leak);
+},5000);

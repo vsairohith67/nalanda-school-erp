@@ -78,13 +78,19 @@ public final class SnapshotInstrumentation extends Instrumentation {
                 code = Activity.RESULT_OK;
                 return;
             }
-            captureGuard = "ROOT_LOOKUP";
-            root = automation.getRootInActiveWindow();
+            root = foregroundRoot(automation);
             requireProductRoot(root);
             captureGuard = "WINDOW_OWNERSHIP";
-            windowId = root.getWindowId();
+            require(root.getWindowId() == windowId);
+            // Do not accept the cached inventory as a post-root focus check.
+            captureGuard = "TREE_WINDOW_REFRESH";
+            require(automation.clearCache());
             window = root.getWindow();
-            require(window != null && window.isActive() && window.getId() == windowId);
+            captureGuard = "WINDOW_OWNERSHIP";
+            require(window != null && window.getId() == windowId);
+            require(window.getDisplayId() == Display.DEFAULT_DISPLAY
+                    && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                    && window.isActive() && window.isFocused());
             captureGuard = "DISPLAY_REGION";
             visibleBounds = new Rect();
             window.getBoundsInScreen(visibleBounds);
@@ -126,6 +132,39 @@ public final class SnapshotInstrumentation extends Instrumentation {
             if (root != null) root.recycle();
             // Public finish disconnects UiAutomation and terminates this self-targeted process.
             finish(code, result);
+        }
+    }
+
+    // Idle events do not establish an accessible active window. Resolve exactly
+    // one focused foreground app before the only root request in this capture.
+    private AccessibilityNodeInfo foregroundRoot(UiAutomation automation) {
+        captureGuard = "TREE_WINDOW_LIST";
+        require(automation.clearCache());
+        List<AccessibilityWindowInfo> windows = automation.getWindows();
+        try {
+            require(windows != null && !windows.isEmpty() && windows.size() <= 64);
+            AccessibilityWindowInfo selected = null;
+            HashSet<Integer> seen = new HashSet<>();
+            for (AccessibilityWindowInfo row : windows) {
+                captureGuard = "TREE_WINDOW_SCOPE";
+                require(row != null && row.getDisplayId() == Display.DEFAULT_DISPLAY);
+                require(row.getId() >= 0 && seen.add(row.getId()));
+                if (!row.isActive() && !row.isFocused()) continue;
+                captureGuard = "TREE_WINDOW_FOCUS";
+                require(selected == null && row.isActive() && row.isFocused());
+                require(row.getType() == AccessibilityWindowInfo.TYPE_APPLICATION);
+                selected = row;
+            }
+            captureGuard = "TREE_WINDOW_MISSING";
+            require(selected != null);
+            windowId = selected.getId();
+            captureGuard = "ROOT_LOOKUP";
+            // Do not prefetch children before binding package and current window.
+            return selected.getRoot(0);
+        } finally {
+            if (windows != null) for (AccessibilityWindowInfo row : windows) {
+                if (row != null) row.recycle();
+            }
         }
     }
 

@@ -42,6 +42,7 @@ export function App() {
   const [compatibility, setCompatibility] = useState<"UNKNOWN" | "READY" | "UPDATE_REQUIRED" | "SERVER_INCOMPATIBLE" | "MAINTENANCE" | "FEATURE_DISABLED">("UNKNOWN");
   const [form, setForm] = useState(freshDraftForm);
   const [notice, setNotice] = useState("");
+  const [resetState, setResetState] = useState<"ERASING" | "LOCAL_RESET_FAILED" | null>(null);
   const adapter = useMemo(() => vault ? new NativeOfflineStorageAdapter(vault) : null, [vault]);
   const pending = useMemo(() => drafts.filter((draft) => !["SYNCED", "REJECTED"].includes(draft.state)).length, [drafts]);
 
@@ -142,7 +143,7 @@ export function App() {
   }
 
   function requestLock() {
-    void lockNow().catch((error) => setNotice(`APP_LOCK_FAILED: ${error instanceof Error ? error.message : "Close the app immediately."}`));
+    void lockNow().catch(() => setNotice("APP_LOCK_FAILED: Close the app immediately."));
   }
 
   async function persistState(id: string, state: LocalDraft["state"]) {
@@ -239,6 +240,8 @@ export function App() {
 
   async function wipeLocalData(confirmation: string) {
     if (!vault || confirmation !== "ERASE LOCAL DRAFTS") throw new Error("Type the exact confirmation phrase.");
+    // Keep the PIN form unavailable until the entire reset succeeds.
+    setResetState("ERASING");
     referenceSuspended.current = true;
     vaultGeneration.current++; refreshController.current.cancel(); callbackLifetime.current?.abort(); setReferencePack(null); setRefreshState(null); setCompatibility("UNKNOWN");
     activeVault.current=null; // Detach before asynchronous wipe and later background events.
@@ -250,10 +253,21 @@ export function App() {
       setForm(freshDraftForm());
       setActive("workspace");
     })();
-    lockPending.current = pending; await pending; lockPending.current = null;
+    lockPending.current = pending;
+    try {
+      await pending;
+    } catch (error) {
+      // Keep the rejected barrier. A background lock can also see this rejection.
+      setResetState("LOCAL_RESET_FAILED");
+      throw error;
+    }
+    lockPending.current = null;
+    setResetState(null);
   }
 
-  if (locked) return <LockScreen onUnlock={unlock} profile={profile} lockFailure={lockPending.current !== null && notice.startsWith("APP_LOCK_FAILED:")} />;
+  if (locked) return <LockScreen onUnlock={unlock} profile={profile}
+    resetPending={resetState === "ERASING"} resetFailed={resetState === "LOCAL_RESET_FAILED"}
+    lockFailure={lockPending.current !== null && notice.startsWith("APP_LOCK_FAILED:")} />;
 
   // The workspace summary can put a page-level refusal above a phone's viewport.
   const showingDrafts = active === "workspace" || active === "drafts";
@@ -306,7 +320,7 @@ export function App() {
               <div className="draft-list">{drafts.map((draft) => <div className="draft-row" key={draft.id}><span className={`state-dot ${draft.state.toLowerCase()}`} /><div className="draft-copy"><strong>{draft.summary}</strong><span>{draft.type.replaceAll("_", " ")} · {syncGuidance(draft.state)}</span></div><div className="draft-amount"><strong>{formatCurrency(draft.amountPaise)}</strong><button onClick={() => void stageSync(draft.id)} disabled={draft.state === "SYNCED" || draft.state === "SYNCING"}>{draft.state === "DRAFT_SAVED_LOCALLY" ? "Queue" : draft.state.replaceAll("_", " ")}</button></div></div>)}</div>
             </article>
           </section>
-        </> : <InfoSection active={active} remoteConfigured={profile.remoteConfigured} referenceReady={Boolean(referencePack)} appVersion={profile.appVersion} compatibility={compatibility} openOnline={() => openOnlineErp().catch((error) => setNotice(error instanceof Error ? error.message : "Online ERP unavailable."))} connect={() => vault ? connectNative().catch((error) => { void recordDiagnostic("AUTHORIZATION_FAILED"); setNotice(error instanceof Error ? error.message : "Authorization could not start."); }) : setNotice("Unlock the app before connecting to the server.")} refresh={() => refreshReferenceData().catch((error) => { if (error?.message === "REFERENCE_REFRESH_CANCELLED") return; void recordDiagnostic("REFERENCE_REFRESH_FAILED"); setNotice(error instanceof Error ? error.message : "Reference data refresh failed."); })} wipe={(confirmation) => wipeLocalData(confirmation).catch((error) => setNotice(`LOCAL_RESET_FAILED: ${error instanceof Error ? error.message : "Close the app and contact the owner."}`))} diagnosticExport={exportDiagnostics} />}
+        </> : <InfoSection active={active} remoteConfigured={profile.remoteConfigured} referenceReady={Boolean(referencePack)} appVersion={profile.appVersion} compatibility={compatibility} openOnline={() => openOnlineErp().catch((error) => setNotice(error instanceof Error ? error.message : "Online ERP unavailable."))} connect={() => vault ? connectNative().catch((error) => { void recordDiagnostic("AUTHORIZATION_FAILED"); setNotice(error instanceof Error ? error.message : "Authorization could not start."); }) : setNotice("Unlock the app before connecting to the server.")} refresh={() => refreshReferenceData().catch((error) => { if (error?.message === "REFERENCE_REFRESH_CANCELLED") return; void recordDiagnostic("REFERENCE_REFRESH_FAILED"); setNotice(error instanceof Error ? error.message : "Reference data refresh failed."); })} wipe={(confirmation) => wipeLocalData(confirmation).catch(() => setNotice("Local reset did not finish. Check the confirmation phrase or contact the owner."))} diagnosticExport={exportDiagnostics} />}
       </main>
     </div>
   );
@@ -382,11 +396,22 @@ function InfoSection({ active, openOnline, connect, refresh, wipe, diagnosticExp
   return <section className="panel info-panel"><ShieldCheck /><p className="eyebrow">DEVICE SECURITY</p><h2>The server still decides</h2><p>App unlock protects local encrypted data. Server access additionally requires an active user, current role assignment, approved device, current authorization versions and both release flags.</p><div className="security-list"><span><CheckCircle2 />App {appVersion} · compatibility {compatibility.replaceAll("_", " ")}</span><span><CheckCircle2 />No password stored in this app</span><span><CheckCircle2 />Rotating, revocable native session</span><span><CheckCircle2 />Background, inactivity and failed-attempt lock</span></div><button className="primary" disabled={!remoteConfigured} onClick={connect}>{remoteConfigured ? "Connect through system browser" : "No remote server configured"}</button><button className="secondary" disabled={!remoteConfigured} onClick={refresh} style={{ marginTop: 12 }}>{referenceReady ? "Refresh encrypted reference data" : "Download encrypted reference data"}</button><button className="secondary" style={{ marginTop: 12 }} onClick={() => void diagnosticExport().then((report) => setDiagnostics(JSON.stringify(report, null, 2)))}>Prepare redacted diagnostics</button>{diagnostics ? <label htmlFor="native-redacted-diagnostics">Opt-in diagnostic report (contains no draft payload)<textarea id="native-redacted-diagnostics" readOnly rows={8} value={diagnostics} /></label> : null}{resetArmed ? <div className="reset-boundary"><p>This permanently erases encrypted local drafts, outbox, cached references, device key and session material. Unsynced drafts cannot be recovered.</p><label htmlFor="reset-confirmation">Type ERASE LOCAL DRAFTS<input id="reset-confirmation" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="danger" disabled={confirmation !== "ERASE LOCAL DRAFTS"} onClick={() => wipe(confirmation)}>Erase this app's local data</button><button className="secondary" onClick={() => { setResetArmed(false); setConfirmation(""); }}>Cancel</button></div> : <button className="danger" style={{ marginTop: 12 }} onClick={() => setResetArmed(true)}>Reset app data</button>}</section>;
 }
 
-export function LockScreen({ onUnlock, profile, lockFailure = false }: { onUnlock: (pin: string) => Promise<void>; profile: AppProfile; lockFailure?: boolean }) {
+export function LockScreen({ onUnlock, profile, lockFailure = false, resetPending = false, resetFailed = false }: {
+  onUnlock: (pin: string) => Promise<void>; profile: AppProfile; lockFailure?: boolean;
+  resetPending?: boolean; resetFailed?: boolean;
+}) {
   const [pin, setPin] = useState("");
   const pinInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [retryAfter, setRetryAfter] = useState(0);
   useEffect(() => { if (retryAfter < 1) return; const timer = window.setInterval(() => setRetryAfter((value) => Math.max(0, value - 1)), 1000); return () => window.clearInterval(timer); }, [retryAfter > 0]);
+  if (resetFailed || resetPending) {
+    return <main className="lock-screen"><div className="lock-card">
+      <h1>Local data reset</h1>
+      {resetFailed
+        ? <p role="alert">Local reset did not finish. Close the app and contact the owner before unlocking again.</p>
+        : <p role="status">Resetting local data…</p>}
+    </div></main>;
+  }
   const submit = async () => {
     setBusy(true); setError("");
     try { await onUnlock(pin); }
