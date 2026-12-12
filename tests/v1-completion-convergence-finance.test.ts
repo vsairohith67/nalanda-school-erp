@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync, backup } from "node:sqlite";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { defaultPermissionMatrix } from "@/lib/role-permissions";
@@ -110,17 +110,19 @@ afterAll(async () => {
     }
   } finally { harness.db = null; harness.cookie = undefined; vi.unstubAllEnvs(); }
 });
-async function actor(role: "SUPER_ADMIN" | "ACCOUNTANT" | "TEACHER" = "SUPER_ADMIN") {
+type FinanceRole = "SUPER_ADMIN" | "ACCOUNTANT" | "TEACHER";
+async function seedActor(tx: Prisma.TransactionClient, role: FinanceRole, fixtureValidFrom: Date) {
+  const user = await tx.user.create({ data: { username: `synthetic-${randomUUID()}`, name: "Invented finance actor", role,
+    passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", mustChangePassword: false, isActive: true, lifecycleStatus: "ACTIVE" } });
+  const assignment = await tx.userRoleAssignment.create({ data: { userId: user.id, role, validFrom: fixtureValidFrom,
+    reason: "SYNTHETIC already-effective fixture authority", activeKey: `${user.id}:${role}` } });
+  return { role, user, assignment, fixtureValidFrom };
+}
+async function actor(role: FinanceRole = "SUPER_ADMIN") {
   const fixtureValidFrom = new Date(Date.now() - 60_000);
-  // Pair only the direct fixture writes. Generated identities/defaults and the
-  // existing transaction settings remain; real sessions/MFA/grants follow below.
-  const { user, assignment } = await db.$transaction(async tx => {
-    const user = await tx.user.create({ data: { username: `synthetic-${randomUUID()}`, name: "Invented finance actor", role,
-      passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN", mustChangePassword: false, isActive: true, lifecycleStatus: "ACTIVE" } });
-    const assignment = await tx.userRoleAssignment.create({ data: { userId: user.id, role, validFrom: fixtureValidFrom,
-      reason: "SYNTHETIC already-effective fixture authority", activeKey: `${user.id}:${role}` } });
-    return { user, assignment };
-  });
+  return activateActor(await db.$transaction(tx => seedActor(tx, role, fixtureValidFrom)));
+}
+async function activateActor({ role, user, assignment, fixtureValidFrom }: Awaited<ReturnType<typeof seedActor>>) {
   const persisted = await db.userRoleAssignment.findUniqueOrThrow({ where: { id: assignment.id },
     include: { user: { select: { id: true, role: true, isActive: true, lifecycleStatus: true, mustChangePassword: true } } } });
   expect(persisted).toMatchObject({ userId: user.id, role, status: "ACTIVE", validUntil: null, endedAt: null,
@@ -133,6 +135,19 @@ async function actor(role: "SUPER_ADMIN" | "ACCOUNTANT" | "TEACHER" = "SUPER_ADM
   await confirmTotpEnrollment(db, { userId: user.id, factorHandle: enrollment.factorHandle,
     token: generateTotpForSyntheticQa({ userId: user.id, authenticatorId: factor.id, secretEnvelope: factor.secretEnvelope! }), environment: boundAuthEnvironment() });
   return { user, assignment, session, factor, context: { userId: user.id, sessionId: session.sessionId, roleAssignmentId: assignment.id } };
+}
+async function concessionActors() {
+  if (postgres) return Promise.all([actor(), actor(), actor(), actor()]);
+  // One SQLite commit for the eight fixture rows. Verify each assignment through
+  // the main client and create all four real sessions and factors after commit.
+  const seeds = await db.$transaction(async tx => {
+    const seed = () => seedActor(tx, "SUPER_ADMIN", new Date(Date.now() - 60_000));
+    return [await seed(), await seed(), await seed(), await seed()] as const;
+  });
+  expect(new Set(seeds.map(seed => seed.user.id)).size).toBe(4);
+  expect(new Set(seeds.map(seed => seed.assignment.id)).size).toBe(4);
+  const [prep, review, approve, apply] = seeds;
+  return [await activateActor(prep), await activateActor(review), await activateActor(approve), await activateActor(apply)] as const;
 }
 type Actor = Awaited<ReturnType<typeof actor>>;
 async function grant(who: Actor, action: string) {
@@ -175,10 +190,7 @@ describe("V1 J2/J3 same-student normal finance boundaries", () => {
     expect(await db.miscIncomeReceipt.count()).toBe(1);
   });
   it("reauthenticates independent concession actors, applies/replays/reverses exact relief and preserves the same student's sale plus current/future fees", async () => {
-    // The four independent fixtures write to one SQLite file. Finish each before starting the next.
-    const [prep, review, approve, apply] = postgres
-      ? await Promise.all([actor(), actor(), actor(), actor()])
-      : [await actor(), await actor(), await actor(), await actor()];
+    const [prep, review, approve, apply] = await concessionActors();
     const row = await student(), control = await student();
     const enrollment = await db.academicYearEnrollment.findUniqueOrThrow({ where: { studentId_academicYear: { studentId: row.id, academicYear: "2025-26" } } });
     await db.feeStructure.createMany({ data: ["2026-27", "2027-28"].map(academicYear => ({ academicYear, className: "VI", termAmount: 1000,

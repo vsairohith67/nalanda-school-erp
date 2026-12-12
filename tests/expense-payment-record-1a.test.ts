@@ -58,17 +58,24 @@ beforeAll(async () => {
   db = new PrismaClient({ datasourceUrl: providerUrl });
   harness.db = db;
   vi.stubEnv("AUTH_SECRET", randomBytes(48).toString("base64url"));
-  await db.schoolSettings.create({ data: { id: "school", schoolName: "Invented School", addressLine1: "Synthetic", city: "Synthetic", phone: "NO-CONTACT", academicYear: "2026-27" } });
-  await db.rolePermission.createMany({ data: Object.entries(defaultPermissionMatrix()).flatMap(([role, entries]) => Object.entries(entries).map(([permission, enabled]) => ({ role, permission, enabled }))) });
-  const actor = (name: string) => db.user.create({ data: { username: `invented-${randomUUID()}`, name, role: "SUPER_ADMIN", passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN" } });
-  maker = await actor("Invented expense preparer"); checker = await actor("Invented independent approver");
-  vendorId = (await db.vendor.create({ data: { vendorCode: "INVENTED-TEACHER-PAYEE", name: "Invented combined-duty payee" } })).id;
-  categoryId = (await db.expenseCategory.create({ data: { name: "Invented Professional Fees", code: "PROFESSIONAL" } })).id;
-  departmentId = (await db.expenseDepartment.create({ data: { name: "Invented Library", code: "LIBRARY" } })).id;
-  // Unrelated, explicitly unapproved payroll/salary fixture sentinels. They
-  // are not the expense payee or a school remuneration policy.
-  const unrelatedPolicy = await db.payrollPolicyVersion.create({ data: { policyCode: "INVENTED-UNRELATED-DO-NOT-APPROVE", versionNumber: 1, name: "Invented unrelated payroll sentinel", effectiveFrom: new Date("2026-01-01") } });
-  await db.salaryStructureVersion.create({ data: { structureCode: "INVENTED-UNRELATED-SALARY", versionNumber: 1, name: "Invented unrelated salary sentinel", policyVersionId: unrelatedPolicy.id, effectiveFrom: new Date("2026-01-01"), estimatedGrossPaise: 432100 } });
+  // Group the SQLite fixture writes into one commit. The service cases below
+  // use the normal client and their own transactions after setup completes.
+  const seed = async (client: Prisma.TransactionClient) => {
+    await client.schoolSettings.create({ data: { id: "school", schoolName: "Invented School", addressLine1: "Synthetic", city: "Synthetic", phone: "NO-CONTACT", academicYear: "2026-27" } });
+    await client.rolePermission.createMany({ data: Object.entries(defaultPermissionMatrix()).flatMap(([role, entries]) => Object.entries(entries).map(([permission, enabled]) => ({ role, permission, enabled }))) });
+    const actor = (name: string) => client.user.create({ data: { username: `invented-${randomUUID()}`, name, role: "SUPER_ADMIN", passwordHash: "UNUSABLE_SYNTHETIC_NO_LOGIN" } });
+    const seededMaker = await actor("Invented expense preparer"); const seededChecker = await actor("Invented independent approver");
+    const seededVendorId = (await client.vendor.create({ data: { vendorCode: "INVENTED-TEACHER-PAYEE", name: "Invented combined-duty payee" } })).id;
+    const seededCategoryId = (await client.expenseCategory.create({ data: { name: "Invented Professional Fees", code: "PROFESSIONAL" } })).id;
+    const seededDepartmentId = (await client.expenseDepartment.create({ data: { name: "Invented Library", code: "LIBRARY" } })).id;
+    // Unrelated, explicitly unapproved payroll/salary fixture sentinels. They
+    // are not the expense payee or a school remuneration policy.
+    const unrelatedPolicy = await client.payrollPolicyVersion.create({ data: { policyCode: "INVENTED-UNRELATED-DO-NOT-APPROVE", versionNumber: 1, name: "Invented unrelated payroll sentinel", effectiveFrom: new Date("2026-01-01") } });
+    await client.salaryStructureVersion.create({ data: { structureCode: "INVENTED-UNRELATED-SALARY", versionNumber: 1, name: "Invented unrelated salary sentinel", policyVersionId: unrelatedPolicy.id, effectiveFrom: new Date("2026-01-01"), estimatedGrossPaise: 432100 } });
+    return { maker: seededMaker, checker: seededChecker, vendorId: seededVendorId, categoryId: seededCategoryId, departmentId: seededDepartmentId };
+  };
+  const fixtures = postgres ? await seed(db) : await db.$transaction(seed);
+  ({ maker, checker, vendorId, categoryId, departmentId } = fixtures);
 });
 afterAll(async () => {
   if (postgres && db) {

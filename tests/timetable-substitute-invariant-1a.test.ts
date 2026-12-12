@@ -1,5 +1,5 @@
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import { DatabaseSync, backup } from "node:sqlite";
 import { mkdtempSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -65,13 +65,19 @@ afterAll(async () => {
 async function fixture() {
   const key = randomUUID();
   const subjectName = `Synthetic Math ${key}`;
-  const absent = await db.staffMember.create({ data: { fullName: `SYNTHETIC B absent ${key}`, designation: "Teacher" } });
-  const otherAbsent = await db.staffMember.create({ data: { fullName: `SYNTHETIC B other absent ${key}`, designation: "Teacher" } });
-  const teacher = await db.timetableTeacher.create({ data: { name: `SYNTHETIC B timetable ${key}`, shortName: key, maxPeriodsPerWeek: 30 } });
-  const candidate = await db.staffMember.create({ data: { fullName: `SYNTHETIC B candidate ${key}`, designation: "Teacher", timetableTeacherId: teacher.id, primarySubject: subjectName } });
-  const classSection = await db.timetableClassSection.create({ data: { className: "VI", section: key, displayName: "SYNTHETIC B VI", groupName: "VI-X", academicYear: year } });
-  const subject = await db.timetableSubject.create({ data: { name: subjectName, shortName: key } });
-  const draft = await db.timetableDraft.create({ data: { academicYear: year, name: `SYNTHETIC B ${key}`, status: "ACTIVE" } });
+  // Commit the SQLite setup together before any duty, service or competing write.
+  const seed = async (client: Prisma.TransactionClient) => {
+    const absent = await client.staffMember.create({ data: { fullName: `SYNTHETIC B absent ${key}`, designation: "Teacher" } });
+    const otherAbsent = await client.staffMember.create({ data: { fullName: `SYNTHETIC B other absent ${key}`, designation: "Teacher" } });
+    const teacher = await client.timetableTeacher.create({ data: { name: `SYNTHETIC B timetable ${key}`, shortName: key, maxPeriodsPerWeek: 30 } });
+    const candidate = await client.staffMember.create({ data: { fullName: `SYNTHETIC B candidate ${key}`, designation: "Teacher", timetableTeacherId: teacher.id, primarySubject: subjectName } });
+    const classSection = await client.timetableClassSection.create({ data: { className: "VI", section: key, displayName: "SYNTHETIC B VI", groupName: "VI-X", academicYear: year } });
+    const subject = await client.timetableSubject.create({ data: { name: subjectName, shortName: key } });
+    const draft = await client.timetableDraft.create({ data: { academicYear: year, name: `SYNTHETIC B ${key}`, status: "ACTIVE" } });
+    return { absent, otherAbsent, teacher, candidate, classSection, subject, draft };
+  };
+  const { absent, otherAbsent, teacher, candidate, classSection, subject, draft } =
+    postgres ? await seed(db) : await db.$transaction(seed);
   const input = { action: "assign", assignmentDate: monday, academicYear: year, absentStaffMemberId: absent.id, substituteStaffMemberId: candidate.id, className: "VI", section: classSection.section, subject: subject.name, reason: "MANUAL", priority: "NORMAL", periodLabel: "Period I", periodStartTime: "09:00", periodEndTime: "09:40" };
   const duty = (data: Record<string, unknown> = {}) => db.timetableEntry.create({ data: { draftId: draft.id, academicYear: year, classSectionId: classSection.id, dayOfWeek: "MONDAY", periodNumber: 1, teacherId: teacher.id, subjectId: subject.id, entryType: "TEACHING", ...data } });
   return { absent, otherAbsent, teacher, candidate, classSection, subject, draft, input, duty };

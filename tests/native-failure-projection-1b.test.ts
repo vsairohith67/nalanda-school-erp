@@ -1568,3 +1568,103 @@ it("ORDERED-IME routes C lock and resume through distinct fresh PIN entries",asy
   expect(roles).toEqual(["C_UNLOCK","D_LOCK","D_RESUME"]);
   expect(actions).toEqual(["tap","text","tap","text","KEYCODE_HOME","start","tap","text"]);
 });
+
+// Test only the existing G branch with its synthetic transport. Keep typed content out of observations.
+const resetContextRun=(a:Android)=>journey(a,pin,async(id,action)=>{
+  if(id==="G-reset-cancel-confirm"){a.beginScenario();await action();}
+});
+const resetContextFailure=(a:Android)=>resetContextRun(a).then(
+  ()=>{throw Error("EXPECTED_G_FAILURE");},error=>a.failure(error),
+);
+it.each([
+  ["AFTER_CANCEL",1],["AFTER_CONFIRM",2],["AFTER_RELAUNCH",3],
+] as const)("G-CONTEXT distinguishes the existing Workspace wait %s",async(phase,target)=>{
+  vi.useFakeTimers();
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const tap=a.tap.bind(a),send=a.run;
+  let unlocks=0,held=0;
+  // Only the chosen synthetic activation settles without changing the locked screen.
+  a.tap=async label=>{
+    if(label!=="Unlock app"||++unlocks!==target)return tap(label);
+    a.run=async args=>{
+      if(args[2]==="tap"){held++;return "";}
+      return send(args);
+    };
+    try {await tap(label);} finally {a.run=send;}
+  };
+  const pending=resetContextFailure(a);
+  await vi.runAllTimersAsync();
+  const failure=await pending;
+  expect(unlocks).toBe(target);expect(held).toBe(1);
+  expect(failure).toMatchObject({
+    predicate:"STATE_WORKSPACE_WAIT",cause:"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY",kind:"ASSERTION",
+    lastMilestone:"CONTROL_UNLOCK_ACTIVATE",context:[phase,"STATE_WORKSPACE_WAIT"],
+    waitObservation:{predicate:"STATE_WORKSPACE_WAIT",completed:false,acquisitionFailures:0},
+  });
+  expect(failure.context).toEqual([phase,"STATE_WORKSPACE_WAIT"]);
+  expect(failure.waitObservation?.successfulTrees).toBeGreaterThan(0);
+  expect(failure.waitObservation?.negativeObservations).toBe(failure.waitObservation?.successfulTrees);
+  excluded(failure);
+},5000);
+it("G-CONTEXT preserves the original inner process failure and same error object",async()=>{
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const send=a.run,unlock=a.unlock.bind(a);
+  let original:unknown;
+  a.run=async args=>{
+    if(args[2]==="text")throw Error("QA_PROCESS_GROUP_UNRECONCILED");
+    return send(args);
+  };
+  a.unlock=async(...args)=>{
+    try {await unlock(...args);}catch(error){original=error;throw error;}
+  };
+  const thrown=await resetContextRun(a).then(()=>{throw Error("EXPECTED_PROCESS_FAILURE");},error=>error);
+  expect(thrown).toBe(original);
+  const failure=a.failure(thrown);
+  expect(failure).toMatchObject({predicate:"PIN_INPUT",kind:"CHILD_PROCESS",cause:"CHILD_GROUP_UNRECONCILED"});
+  expect(failure.context).toEqual(["AFTER_CANCEL","PIN_INPUT"]);
+  expect(a.failure(thrown).context).toEqual(["AFTER_CANCEL","PIN_INPUT"]);excluded(failure);
+},5000);
+it.each([1,2])("G-CONTEXT leaves subsequent empty-queue failure %s untagged",async target=>{
+  vi.useFakeTimers();
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const text=a.text.bind(a),tree=a.tree.bind(a);
+  let checks=0;
+  a.text=async label=>{
+    if(label!=="0 items"||++checks!==target)return text(label);
+    a.tree=async()=>{throw Error("QA_PROCESS_RETENTION_FAILED");};
+    try {return await text(label);} finally {a.tree=tree;}
+  };
+  const pending=resetContextFailure(a);
+  await vi.runAllTimersAsync();
+  const failure=await pending;
+  expect(checks).toBe(target);
+  expect(failure).toMatchObject({predicate:"STATE_EMPTY_QUEUE_WAIT",kind:"RETENTION",cause:"PRIVATE_RETENTION_FAILED"});
+  expect(failure.context).toEqual(["STATE_EMPTY_QUEUE_WAIT"]);excluded(failure);
+},5000);
+it("G-CONTEXT does not credit confirmation when the reset field command fails",async()=>{
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const send=a.run;let entries=0;
+  a.run=async args=>{
+    if(args[2]==="text"&&++entries===2)throw Error("QA_PROCESS_RETENTION_FAILED");
+    return send(args);
+  };
+  const failure=await resetContextFailure(a);
+  expect(entries).toBe(2);
+  expect(failure).toMatchObject({predicate:"RESET_CONFIRMATION_INPUT",cause:"PRIVATE_RETENTION_FAILED"});
+  expect(failure.context).toEqual(["RESET_CONFIRMATION_INPUT"]);excluded(failure);
+},5000);
+it("G-CONTEXT leaves an unclassified exception unknown without copying its message",async()=>{
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const original=Error(secret);
+  a.unlock=async()=>{throw original;};
+  await expect(resetContextRun(a)).rejects.toBe(original);
+  const failure=a.failure(original);
+  expect(failure).toMatchObject({predicate:"SCENARIO_ASSERTION",cause:"ASSERTION_OR_OPERATION_UNKNOWN"});
+  expect(failure.context).toEqual([]);excluded(failure);
+},5000);
+it("G-CONTEXT never labels a direct unlock outside the G journey",async()=>{
+  const {a}=coldRestartJourneyFixture("G-reset-cancel-confirm");
+  const failure=await a.unlock(pin,"G_CANCEL").then(()=>{throw Error("UNEXPECTED_UNLOCK");},error=>a.failure(error));
+  expect(failure.predicate).toBe("PIN_FIELD_UNIQUE");
+  expect(failure.context).toEqual(["PIN_FIELD_UNIQUE"]);excluded(failure);
+},5000);

@@ -596,12 +596,21 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(pin,"E_COLD");
   });
   await record("G-reset-cancel-confirm", async () => {
+    // Only annotate a failed unlock. Keep the original predicate and error, with no pending phase.
+    const failedUnlock=(error:unknown,phase:"AFTER_CANCEL"|"AFTER_CONFIRM"|"AFTER_RELAUNCH"):never=>{
+      if(error instanceof AndroidFailure)error.diagnostic.context.unshift(phase);
+      throw error;
+    };
     await a.tap("Security"); await a.tap("Reset app data"); await a.tap("Cancel"); await a.text("Reset app data");
-    await a.tap("Lock"); await a.locked(); await a.unlock(pin,"G_CANCEL"); // cancellation preserved the vault
+    await a.tap("Lock"); await a.locked();
+    try { await a.unlock(pin,"G_CANCEL"); } catch(error) { failedUnlock(error,"AFTER_CANCEL"); } // cancellation preserved the vault
     await a.tap("Security"); await a.tap("Reset app data"); await a.input("ERASE LOCAL DRAFTS"); await a.tap("Erase this app's local data"); await a.locked();
     const replacement=pin === "31415926" ? "27182818" : "31415926";
-    await a.unlock(replacement,"G_NEW"); await a.text("0 items"); // unlock awaits the real reset barrier
-    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(replacement,"G_COLD"); await a.text("0 items");
+    try { await a.unlock(replacement,"G_NEW"); } catch(error) { failedUnlock(error,"AFTER_CONFIRM"); }
+    await a.text("0 items"); // unlock awaits the real reset barrier
+    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm();
+    try { await a.unlock(replacement,"G_COLD"); } catch(error) { failedUnlock(error,"AFTER_RELAUNCH"); }
+    await a.text("0 items");
   });
   await record("H-platform-accessibility-layout",async()=>{
     await a.tap("Lock");await a.locked();

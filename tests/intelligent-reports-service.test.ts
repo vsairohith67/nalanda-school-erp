@@ -8,6 +8,7 @@ import {tmpdir} from "node:os";
 import path from "node:path";
 import {performance} from "node:perf_hooks";
 import {authorize,type Identity} from "../lib/intelligent-reports/access";
+import {loadAuthorizationSnapshot} from "../lib/iam/effective-access";
 import {execute,executeSource,readReport,pageReport,reportCsv,options} from "../lib/intelligent-reports/service";
 import type {Query} from "../lib/intelligent-reports/contract";
 import {NextRequest} from "next/server";
@@ -65,15 +66,38 @@ async function grant(who:Identity,permission:string,effect="ALLOW",scope?:Intell
   const create=()=>client.userPermissionOverride.create({data:{userId:who.userId,permission,effect,reason:"SYNTHETIC test grant",createdByUserId:actor.userId,validFrom:date("2026-01-01")}});
   return scope?scope.phase("report-grant-create",create):create();
 }
-async function initialRoleGrants(who:Identity,scope:IntelligentReportsObservation) {
-  // These four direct fixture writes have no intervening authorization action.
-  // Preserve Prisma defaults/constraints and verify the persisted dataset before
-  // running the unchanged real IAM calls. Each await retains the abort guard.
+async function verifyRoleIdentity(client:Prisma.TransactionClient,who:Awaited<ReturnType<typeof identity>>,role:string,scope:IntelligentReportsObservation,expectedGrants:number){
+  // Missing or stale identities can also be denied. Check the real IAM view
+  // before testing refusal and again on the committed client.
+  const snapshot=await scope.phase("fixture-create",()=>loadAuthorizationSnapshot(client,who));
+  const account=await scope.phase("fixture-create",()=>client.user.findUniqueOrThrow({
+    where:{id:who.userId},select:{role:true,credentialVersion:true,mustChangePassword:true}
+  }));
+  expect(account).toEqual({role,credentialVersion:1,mustChangePassword:false});
+  expect(snapshot.user).toMatchObject({id:who.userId,isActive:true,lifecycleStatus:"ACTIVE",authorizationVersion:1});
+  expect(snapshot.selectedAssignmentId).toBe(who.roleAssignmentId);
+  expect(snapshot.roleAssignment).toMatchObject({id:who.roleAssignmentId,userId:who.userId,role,status:"ACTIVE",validFrom:date("2026-01-01"),validUntil:null});
+  expect(snapshot.roleAssignment!.validFrom.getTime()).toBeLessThanOrEqual(snapshot.now.getTime());
+  expect(snapshot.session?.id).toBe(who.sessionId);
+  expect(snapshot.session?.userId).toBe(who.userId);
+  expect(snapshot.session?.activeRoleAssignmentId).toBe(who.roleAssignmentId);
+  expect(snapshot.session?.credentialVersion).toBe(account.credentialVersion);
+  expect(snapshot.session?.authorizationVersion).toBe(snapshot.user!.authorizationVersion);
+  expect(snapshot.session?.revokedAt).toBeNull();
+  expect(snapshot.session!.expiresAt.getTime()).toBeGreaterThan(snapshot.now.getTime());
+  expect(snapshot.overrides.length).toBe(expectedGrants);
+}
+async function initialRoleGrants(client:Prisma.TransactionClient,who:Identity,scope:IntelligentReportsObservation) {
+  // Grant only after the pre-grant refusal on the same client.
+  // Each individual operation remains guarded by the original test signal.
+  // The full persisted grant set is checked separately after commit.
   const permissions=["USE_INTELLIGENT_REPORTS","USE_IR_ACADEMIC","USE_IR_FEES","VIEW_PENDING_DUES"];
   await scope.phase("report-grant-create",async()=>{
-    const result=await db.userPermissionOverride.createMany({data:permissions.map(permission=>({userId:who.userId,permission,effect:"ALLOW",reason:"SYNTHETIC test grant",createdByUserId:actor.userId,validFrom:date("2026-01-01")}))});
+    const result=await client.userPermissionOverride.createMany({data:permissions.map(permission=>({userId:who.userId,permission,effect:"ALLOW",reason:"SYNTHETIC test grant",createdByUserId:actor.userId,validFrom:date("2026-01-01")}))});
     expect(result.count).toBe(4);
   });
+}
+async function verifyInitialRoleGrants(who:Identity,scope:IntelligentReportsObservation) {
   await scope.phase("report-grant-create",async()=>{
     const rows=await db.userPermissionOverride.findMany({where:{userId:who.userId},orderBy:{permission:"asc"}});
     expect(rows.map(row=>row.permission)).toEqual(["USE_INTELLIGENT_REPORTS","USE_IR_ACADEMIC","USE_IR_FEES","VIEW_PENDING_DUES"]);
@@ -176,10 +200,16 @@ it("enforces production OFF, role OFF, user deny, export OFF and stale sessions"
 it("eligible leadership needs module grants; Accountant academics require explicit underlying grant",async(context)=>{
   for(const [role,caseId] of [["DIRECTOR","role-director"],["PRINCIPAL","role-principal"],["ACCOUNTANT","role-accountant"],["ADMIN","role-admin"],["TEACHER","role-teacher"],["PARENT","role-parent"],["STUDENT","role-student"],["VIEWER","role-viewer"],["COMPUTER_OPERATOR","role-computer-operator"],["GATE_STAFF","role-gate-staff"]] as const){
     await observedReportingRole(context,caseId,async scope=>{
-    const who=await observedFixtureWrites(scope,client=>identity(role,scope,client));
-    await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who)).rejects.toMatchObject({code:"ACCESS_DENIED"});});
+    const who=await observedFixtureWrites(scope,async client=>{
+      const created=await identity(role,scope,client);
+      await verifyRoleIdentity(client,created,role,scope,0);
+      await scope.phase("report-expected-refusal",async()=>{await expect(authorize(client,created)).rejects.toMatchObject({code:"ACCESS_DENIED"});});
+      await initialRoleGrants(client,created,scope);
+      return created;
+    });
+    await verifyRoleIdentity(db,who,role,scope,4);
+    await verifyInitialRoleGrants(who,scope);
     const roleGrant=(permission:string,client:Prisma.TransactionClient=db)=>grant(who,permission,"ALLOW",scope,client);
-    await initialRoleGrants(who,scope);
     if(["DIRECTOR","PRINCIPAL","ACCOUNTANT"].includes(role)){
       await scope.phase("report-authorization",()=>authorize(db,who,"FEES"));
       if(role==="ACCOUNTANT")await scope.phase("report-expected-refusal",async()=>{await expect(authorize(db,who,"ACADEMIC")).rejects.toMatchObject({code:"ACCESS_DENIED"});});
