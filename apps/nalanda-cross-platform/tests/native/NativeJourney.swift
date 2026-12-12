@@ -7,8 +7,12 @@ final class NativeJourney: XCTestCase {
     func text(_ value: String) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: value == "0 items" ? "label == %@" : "label CONTAINS %@", value)).firstMatch
     }
-    func require(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(text(value).waitForExistence(timeout: 30), "Expected native state: \(value)", file: file, line: line)
+    func require(_ value: String, observeWelcome: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
+        let found = text(value).waitForExistence(timeout: 30)
+        if observeWelcome && value == "Welcome back" {
+            print(found ? "NALANDA_NATIVE_A_WELCOME_RETURN:FOUND" : "NALANDA_NATIVE_A_WELCOME_RETURN:NOT_FOUND")
+        }
+        XCTAssertTrue(found, "Expected native state: \(value)", file: file, line: line)
     }
     func tap(_ value: String) {
         let button = app.buttons[value].firstMatch
@@ -17,7 +21,7 @@ final class NativeJourney: XCTestCase {
         XCTAssertTrue(button.isHittable); XCTAssertTrue(button.isEnabled); button.tap()
     }
     func locked(observeCleanLaunch: Bool = false) {
-        require("Welcome back")
+        require("Welcome back", observeWelcome: observeCleanLaunch)
         if observeCleanLaunch { print("NALANDA_NATIVE_A_STEP:ABSENCE") }
         for value in ["April fee", "Science lab supplies", "Hall booking", "Recent drafts"] { XCTAssertFalse(text(value).exists) }
     }

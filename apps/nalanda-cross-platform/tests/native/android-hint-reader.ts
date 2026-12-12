@@ -9,13 +9,16 @@ export const hintReaderPackage = "com.nalandaps.qa.snapshot";
 export const hintReaderComponent = `${hintReaderPackage}/.SnapshotInstrumentation`;
 const sourceRoot = "apps/nalanda-cross-platform/tests/native/android-hint-reader/";
 const protocol = "NPS_NATIVE_HINT_TREE_V1";
+const imeProtocol = "NPS_NATIVE_DRAFT_IME_V1";
+export type DraftField = "DRAFT_PURPOSE" | "DRAFT_AMOUNT";
+export type DraftImeDecision = "INTERACTIVE_IME" | "WITHHOLD_BACK";
 const limit = 65536;
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const refusal = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
 export type HelperStage = "android-helper-install"|"android-helper-uninstall";
 export type HelperRun = (args: string[], stage?: HelperStage, rejectStderr?: boolean) => Promise<string>;
 // Fixed diagnostic categories only. They never authorise a failed capture.
-export const nativeHintGuards = ["NONCE","AUTOMATION","SERVICE_INFO","SERVICE_CONFIGURATION","IDLE_READINESS","ROOT_OWNERSHIP","WINDOW_OWNERSHIP","DISPLAY_REGION","ROOT_VISIBILITY","NODE_TREE","SERIALIZATION"] as const;
+export const nativeHintGuards = ["NONCE","AUTOMATION","SERVICE_INFO","SERVICE_CONFIGURATION","IDLE_READINESS","ROOT_OWNERSHIP","WINDOW_OWNERSHIP","DISPLAY_REGION","ROOT_VISIBILITY","NODE_TREE","SERIALIZATION","REQUEST_MODE","ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_LOOKUP","ROOT_PACKAGE_MISSING","ROOT_PACKAGE_COMPARISON","ROOT_PACKAGE_MISMATCH","IME_WINDOWS","IME_WINDOW_SCOPE","IME_APP_AUTHORITY","IME_OTHER_WINDOW","IME_AMBIGUOUS"] as const;
 export type NativeHintGuard = typeof nativeHintGuards[number];
 export type HintCaptureFailure = {
   stage: "ADMISSION"|"INSTRUMENTATION"|"BUNDLE"|"CANONICAL_TREE"|"RECONCILIATION";
@@ -27,6 +30,9 @@ function noteHintGuard(trace: HintCaptureFailure|undefined, stage: HintCaptureFa
 }
 /** A failure-only exact frame projection. It never returns XML or capture authority. */
 export function projectNativeHintRefusal(output:string,nonce:string):NativeHintGuard|null {
+  return projectRefusalFor(output,nonce,protocol);
+}
+function projectRefusalFor(output:string,nonce:string,expected:typeof protocol|typeof imeProtocol):NativeHintGuard|null {
   if(typeof output!=="string" || typeof nonce!=="string" || !/^[a-f0-9]{32}$/.test(nonce) || Buffer.byteLength(output,"utf8")>1024) return null;
   const fields=new Map<string,string>();let finished=false;
   for(const line of output.split(/\r?\n/)) {
@@ -36,8 +42,26 @@ export function projectNativeHintRefusal(output:string,nonce:string):NativeHintG
     if(finished || !match || !["nps_protocol","nps_nonce","nps_status","nps_guard"].includes(match[1]) || fields.has(match[1]))return null;
     fields.set(match[1],match[2]);
   }
-  if(!finished || fields.size!==4 || fields.get("nps_protocol")!==protocol || fields.get("nps_nonce")!==nonce || fields.get("nps_status")!=="REFUSED")return null;
+  if(!finished || fields.size!==4 || fields.get("nps_protocol")!==expected || fields.get("nps_nonce")!==nonce || fields.get("nps_status")!=="REFUSED")return null;
   return nativeHintGuards.find(value=>value===fields.get("nps_guard"))??null;
+}
+
+function parseDraftIme(output:string,nonce:string,trace:HintCaptureFailure):DraftImeDecision {
+  noteHintGuard(trace,"BUNDLE","FINAL_FRAME");
+  assert(typeof output==="string" && Buffer.byteLength(output,"utf8")<=1024 && /^[a-f0-9]{32}$/.test(nonce),refusal);
+  const fields=new Map<string,string>();
+  let finished=false;
+  for (const line of output.split(/\r?\n/)) {
+    if (line==="") continue;
+    if (line==="INSTRUMENTATION_CODE: -1") {assert(!finished,refusal);finished=true;continue;}
+    const match=/^INSTRUMENTATION_RESULT: (nps_protocol|nps_nonce|nps_status|nps_ime)=([A-Za-z0-9_]+)$/.exec(line);
+    assert(!finished && match && !fields.has(match[1]),refusal);
+    fields.set(match[1],match[2]);
+  }
+  const decision=fields.get("nps_ime");
+  assert(finished && fields.size===4 && fields.get("nps_protocol")===imeProtocol && fields.get("nps_nonce")===nonce && fields.get("nps_status")==="PASS",refusal);
+  assert(decision==="INTERACTIVE_IME" || decision==="WITHHOLD_BACK",refusal);
+  return decision;
 }
 
 export type HelperState = {
@@ -323,6 +347,8 @@ export class AndroidHintReader {
   private installationClaimed=false;
   private cleanupClaimed=false;
   private captureInFlight=false;
+  private imeAttempts=0;
+  private lastImeTree=0;
   private readonly artifact:Readonly<{apk:string;sha256:string}>;
   constructor(private readonly run:HelperRun,private readonly hostSettled:()=>boolean,artifact:{apk:string;sha256:string}) {this.artifact=Object.freeze({...artifact});}
   async install() {
@@ -342,7 +368,7 @@ export class AndroidHintReader {
   async capture() {
     const trace:HintCaptureFailure={stage:"ADMISSION",guard:"ADMISSION"};
     try {
-      assert(this.state.hashVerified && this.state.cleanup==="NOT_EXECUTED" && this.state.remote!=="UNKNOWN" && this.state.captures<1000,refusal);
+      assert(this.state.hashVerified && this.state.cleanup==="NOT_EXECUTED" && this.state.remote!=="UNKNOWN" && this.state.captures+this.imeAttempts<1000,refusal);
     } catch(error) {this.state.captureFailure=Object.freeze({...trace});throw error;}
     const nonce=randomBytes(16).toString("hex");this.state.remote="UNKNOWN";this.captureInFlight=true;
     let output="";
@@ -353,6 +379,35 @@ export class AndroidHintReader {
       await this.reconcile(trace);this.state.captures++;return xml;
     } catch(error) {
       const nativeGuard=trace.stage==="BUNDLE"?projectNativeHintRefusal(output,nonce):null;
+      const failure:HintCaptureFailure=nativeGuard?{stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard}:{...trace};
+      this.state.captureFailure=Object.freeze(failure);
+      if(error instanceof Error && /^QA_PROCESS_[A-Z_]+$/.test(error.message))throw error;
+      throw Error(refusal);
+    } finally {this.captureInFlight=false;}
+  }
+  // Each F input gets one metadata request. Never count metadata as a tree.
+  async draftIme(field:DraftField):Promise<DraftImeDecision> {
+    const trace:HintCaptureFailure={stage:"ADMISSION",guard:"ADMISSION"};
+    try {
+      assert(this.state.absent && this.state.installed && this.state.installAttempts===1 && this.state.hashVerified,refusal);
+      assert(!this.captureInFlight && !this.cleanupClaimed && this.state.cleanup==="NOT_EXECUTED" && this.state.remote==="SETTLED" && !this.state.captureFailure,refusal);
+      assert(this.imeAttempts<2 && field===(this.imeAttempts===0?"DRAFT_PURPOSE":"DRAFT_AMOUNT"),refusal);
+      assert(this.state.captures>this.lastImeTree && this.state.captures+this.imeAttempts<1000 && this.hostSettled(),refusal);
+    } catch(error) {this.state.captureFailure??=Object.freeze({...trace});throw error;}
+    const nonce=randomBytes(16).toString("hex");
+    this.lastImeTree=this.state.captures;this.imeAttempts++;
+    this.state.remote="UNKNOWN";this.captureInFlight=true;
+    let output="";
+    try {
+      noteHintGuard(trace,"INSTRUMENTATION","INSTRUMENTATION_OPERATION");
+      output=await this.run(["shell","am","instrument","-w","-r","-e","nonce",nonce,"-e","nps_request",imeProtocol,hintReaderComponent],undefined,true);
+      const decision=parseDraftIme(output,nonce,trace);
+      await this.reconcile(trace);
+      noteHintGuard(trace,"RECONCILIATION","HOST_SETTLEMENT");
+      assert(this.hostSettled() && !this.state.captureFailure && !this.cleanupClaimed,refusal);
+      return decision;
+    } catch(error) {
+      const nativeGuard=trace.stage==="BUNDLE"?projectRefusalFor(output,nonce,imeProtocol):null;
       const failure:HintCaptureFailure=nativeGuard?{stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard}:{...trace};
       this.state.captureFailure=Object.freeze(failure);
       if(error instanceof Error && /^QA_PROCESS_[A-Z_]+$/.test(error.message))throw error;

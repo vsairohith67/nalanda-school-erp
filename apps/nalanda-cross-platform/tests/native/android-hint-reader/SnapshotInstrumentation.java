@@ -6,6 +6,7 @@ import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.util.Base64;
@@ -15,6 +16,8 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.ByteArrayOutputStream;
 import java.security.MessageDigest;
+import java.util.HashSet;
+import java.util.List;
 import org.xmlpull.v1.XmlSerializer;
 
 /** Test-only public Android accessibility reader; never runs in the ERP process. */
@@ -22,6 +25,9 @@ public final class SnapshotInstrumentation extends Instrumentation {
     private static final String PRODUCT = "com.nalandaps.erp";
     private static final String PROTOCOL = "NPS_NATIVE_HINT_TREE_V1";
     private static final int LIMIT = 65536;
+    private static final String IME_PROTOCOL = "NPS_NATIVE_DRAFT_IME_V1";
+    private boolean imeRequest;
+    private boolean requestValid;
     private String nonce;
     // Assigned only fixed source literals; never an exception or observed value.
     private String captureGuard = "NONCE";
@@ -33,18 +39,23 @@ public final class SnapshotInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         nonce = arguments == null ? null : arguments.getString("nonce");
+        imeRequest = arguments != null && arguments.containsKey("nps_request");
+        requestValid = !imeRequest || IME_PROTOCOL.equals(arguments.getString("nps_request"));
         start();
     }
 
     @Override public void onStart() {
         Bundle result = new Bundle();
-        result.putString("nps_protocol", PROTOCOL);
+        String protocol = imeRequest ? IME_PROTOCOL : PROTOCOL;
+        result.putString("nps_protocol", protocol);
         result.putString("nps_nonce", nonce == null ? "" : nonce);
         int code = Activity.RESULT_CANCELED;
         AccessibilityNodeInfo root = null;
         AccessibilityWindowInfo window = null;
         try {
             require(nonce != null && nonce.matches("[a-f0-9]{32}"));
+            captureGuard = "REQUEST_MODE";
+            require(requestValid);
             captureGuard = "AUTOMATION";
             UiAutomation automation = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
             require(automation != null);
@@ -59,9 +70,17 @@ public final class SnapshotInstrumentation extends Instrumentation {
             // Same idle bounds as the platform dump; no connection retry or added sleep.
             captureGuard = "IDLE_READINESS";
             automation.waitForIdle(1000, 10000);
-            captureGuard = "ROOT_OWNERSHIP";
+            if (imeRequest) {
+                String decision = draftIme(automation);
+                captureGuard = "SERIALIZATION";
+                result.putString("nps_status", "PASS");
+                result.putString("nps_ime", decision);
+                code = Activity.RESULT_OK;
+                return;
+            }
+            captureGuard = "ROOT_LOOKUP";
             root = automation.getRootInActiveWindow();
-            require(root != null && PRODUCT.contentEquals(root.getPackageName()));
+            requireProductRoot(root);
             captureGuard = "WINDOW_OWNERSHIP";
             windowId = root.getWindowId();
             window = root.getWindow();
@@ -98,7 +117,7 @@ public final class SnapshotInstrumentation extends Instrumentation {
         } catch (Exception refused) {
             // No exception message, unknown string, hint or typed value leaves this process.
             result.clear();
-            result.putString("nps_protocol", PROTOCOL);
+            result.putString("nps_protocol", protocol);
             result.putString("nps_nonce", nonce != null && nonce.matches("[a-f0-9]{32}") ? nonce : "");
             result.putString("nps_status", "REFUSED");
             result.putString("nps_guard", captureGuard);
@@ -107,6 +126,89 @@ public final class SnapshotInstrumentation extends Instrumentation {
             if (root != null) root.recycle();
             // Public finish disconnects UiAutomation and terminates this self-targeted process.
             finish(code, result);
+        }
+    }
+
+    private void requireProductRoot(AccessibilityNodeInfo candidate) {
+        captureGuard = "ROOT_MISSING";
+        require(candidate != null);
+        captureGuard = "ROOT_PACKAGE_LOOKUP";
+        CharSequence owner = candidate.getPackageName();
+        captureGuard = "ROOT_PACKAGE_MISSING";
+        require(owner != null);
+        captureGuard = "ROOT_PACKAGE_COMPARISON";
+        boolean product = PRODUCT.contentEquals(owner);
+        captureGuard = "ROOT_PACKAGE_MISMATCH";
+        require(product);
+    }
+
+    // One current display snapshot. No child prefetch, title, field or IME node access.
+    private String draftIme(UiAutomation automation) {
+        captureGuard = "DISPLAY_REGION";
+        DisplayManager displays = (DisplayManager) getContext().getSystemService(android.content.Context.DISPLAY_SERVICE);
+        require(displays != null);
+        Display display = displays.getDisplay(Display.DEFAULT_DISPLAY);
+        require(display != null && display.isValid());
+        Point size = new Point();
+        display.getRealSize(size);
+        require(size.x > 0 && size.y > 0);
+        Rect screen = new Rect(0, 0, size.x, size.y);
+
+        captureGuard = "IME_WINDOWS";
+        require(automation.clearCache());
+        List<AccessibilityWindowInfo> windows = automation.getWindows();
+        AccessibilityNodeInfo candidate = null;
+        try {
+            require(windows != null && !windows.isEmpty() && windows.size() <= 64);
+            AccessibilityWindowInfo app = null, ime = null;
+            HashSet<Integer> seen = new HashSet<>();
+            int previousLayer = Integer.MAX_VALUE;
+            Region above = new Region();
+            for (AccessibilityWindowInfo row : windows) {
+                captureGuard = "IME_WINDOW_SCOPE";
+                require(row != null && row.getDisplayId() == Display.DEFAULT_DISPLAY);
+                require(row.getId() >= 0 && seen.add(row.getId()));
+                require(row.getLayer() >= 0 && row.getLayer() < previousLayer);
+                previousLayer = row.getLayer();
+                Region visible = new Region();
+                row.getRegionInScreen(visible);
+                visible.op(screen, Region.Op.INTERSECT);
+                visible.op(above, Region.Op.DIFFERENCE);
+                if (row.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    captureGuard = "IME_APP_AUTHORITY";
+                    require(app == null && row.isActive() && row.isFocused() && !visible.isEmpty());
+                    app = row;
+                } else {
+                    captureGuard = "IME_OTHER_WINDOW";
+                    require(!row.isActive() && !row.isFocused());
+                    if (row.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        captureGuard = "IME_AMBIGUOUS";
+                        require(ime == null && !visible.isEmpty());
+                        ime = row;
+                    } else {
+                        require(row.getType() == AccessibilityWindowInfo.TYPE_SYSTEM);
+                    }
+                }
+                above.op(visible, Region.Op.UNION);
+            }
+            captureGuard = "IME_APP_AUTHORITY";
+            require(app != null);
+            captureGuard = "IME_AMBIGUOUS";
+            require(ime == null || ime.getLayer() > app.getLayer());
+            captureGuard = "ROOT_LOOKUP";
+            candidate = app.getRoot(0);
+            requireProductRoot(candidate);
+            captureGuard = "WINDOW_OWNERSHIP";
+            require(candidate.getWindowId() == app.getId());
+            captureGuard = "ROOT_VISIBILITY";
+            require(candidate.isVisibleToUser());
+            // No reported IME is a reason to withhold Back, never proof of dismissal.
+            return ime == null ? "WITHHOLD_BACK" : "INTERACTIVE_IME";
+        } finally {
+            if (candidate != null) candidate.recycle();
+            if (windows != null) for (AccessibilityWindowInfo row : windows) {
+                if (row != null) row.recycle();
+            }
         }
     }
 

@@ -670,6 +670,101 @@ const journeyDiagnostic=(out:string,err="",passed=false,binding:PublicSource=sou
 const aEntry=(id:string)=>"NALANDA_NATIVE_A_STEP:"+id;
 const aFailed="Test Case '-[NativeJourney.NativeJourney testNoRemoteJourney]' failed (12.34 seconds).";
 const aSteps=["LAUNCH","WELCOME","ABSENCE","PROFILE","VERSION"];
+
+// Only a returned value from A's one existing Welcome query is reportable.
+const welcomePrefix=[aBegin,aEntry("LAUNCH"),aEntry("WELCOME")];
+const welcomeFound="NALANDA_NATIVE_A_WELCOME_RETURN:FOUND",welcomeMiss="NALANDA_NATIVE_A_WELCOME_RETURN:NOT_FOUND";
+it("A-WELCOME distinguishes a returned false from a generic masked failure",()=>{
+ const actual=journeyDiagnostic([...welcomePrefix,welcomeMiss,secret,aFailed].join("\r\n"));
+ expect(actual).toMatchObject({welcomeWaitResult:"NOT_FOUND",lastCleanLaunchStep:"WELCOME",scenarioObservation:"A-clean-launch",protocolStatus:"OBSERVED"});
+ expect(actual.stdout.firstKnownDiagnostic).toEqual({category:"XCTEST_CASE_FAILED_MARKER",context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});
+ excluded(actual);
+});
+it("A-WELCOME records true without crediting a later failed assertion as a pass",()=>{
+ const trace=[...welcomePrefix,welcomeFound,aEntry("ABSENCE"),aEntry("PROFILE"),swiftAssertion("XCTAssertTrue failed - Expected native state: NO REMOTE SERVER CONFIGURED"),aFailed].join("\n");
+ const actual=journeyDiagnostic("",trace);
+ expect(actual).toMatchObject({welcomeWaitResult:"FOUND",lastCleanLaunchStep:"PROFILE",scenarioObservation:"A-clean-launch"});
+ expect(actual.stderr.firstKnownDiagnostic).toMatchObject({category:"XCTEST_EXPECTED_STATE_NOT_FOUND",state:"NO_REMOTE_PROFILE",sourceBound:true});
+ expect(appleScenarioMarkers(streams(""),streams(trace),false).scenarios).toEqual([{scenario:"A-clean-launch",assertion:"NOT_COMPLETED"}]);
+ excluded(actual);
+});
+it("A-WELCOME keeps a returned value independent of the earlier framework category",()=>{
+ const actual=journeyDiagnostic([...welcomePrefix,"Error Domain=XCTestErrorDomain Code=1 UserInfo="+secret,welcomeFound,aFailed].join("\n"));
+ expect(actual.welcomeWaitResult).toBe("FOUND");expect(actual.stdout.firstKnownDiagnostic?.category).toBe("FRAMEWORK_XCTEST_ERROR");excluded(actual);
+});
+it("A-WELCOME never infers a return from old steps or a source assertion",()=>{
+ for(const rest of [[],[aEntry("ABSENCE")],[swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back")]]){
+  const actual=journeyDiagnostic([...welcomePrefix,...rest,aFailed].join("\n"));
+  expect(actual.welcomeWaitResult).toBe("UNKNOWN");expect(actual.lastCleanLaunchStep).toBe(rest[0]===aEntry("ABSENCE")?"ABSENCE":"WELCOME");excluded(actual);
+ }
+});
+it("A-WELCOME refuses duplicate conflicting or contaminated return markers",()=>{
+ for(const values of [[welcomeFound,welcomeFound],[welcomeFound,welcomeMiss],[welcomeMiss+secret],[secret+welcomeFound],[welcomeFound,welcomeMiss+" "],["NALANDA_NATIVE_A_WELCOME_RETURN:OTHER"]]){
+  const actual=journeyDiagnostic([...welcomePrefix,...values,aFailed].join("\n"));
+  expect(actual.welcomeWaitResult).toBe("UNKNOWN");expect(actual.lastCleanLaunchStep).toBe("WELCOME");excluded(actual);
+ }
+});
+it("A-WELCOME rejects an unbracketed late or contradictory outcome",()=>{
+ for(const rows of [[welcomeMiss,...welcomePrefix,aFailed],[aBegin,welcomeFound,aEntry("LAUNCH"),aEntry("WELCOME"),aFailed],
+  [aBegin,aEntry("WELCOME"),welcomeMiss,aFailed],[...welcomePrefix,welcomeFound],[...welcomePrefix,aFailed,welcomeFound],
+  [...welcomePrefix,aEntry("ABSENCE"),welcomeFound,aFailed],[...welcomePrefix,welcomeMiss,aEntry("ABSENCE"),aFailed],
+  [...welcomePrefix,welcomeFound,swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back"),aFailed]]){
+  const actual=journeyDiagnostic(rows.join("\n"));expect(actual.welcomeWaitResult).toBe("UNKNOWN");excluded(actual);
+ }
+ const first="Error Domain=XCTestErrorDomain Code=1 UserInfo="+secret;
+ const conflict=swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back");
+ for(const [out,err] of [
+  [[...welcomePrefix,first,welcomeFound,conflict,aFailed].join("\n"),""],
+  [[...welcomePrefix,first,welcomeFound,aFailed].join("\n"),conflict],
+  [[...welcomePrefix,first,welcomeFound,aFailed].join("\n"),first+"\n"+conflict]]){
+  const actual=journeyDiagnostic(out,err);
+  expect(actual.welcomeWaitResult).toBe("UNKNOWN");
+  expect(actual.stdout.firstKnownDiagnostic?.category).toBe("FRAMEWORK_XCTEST_ERROR");
+  expect(actual.lastCleanLaunchStep).toBe("WELCOME");excluded(actual);
+ }
+ for(const label of ["NO REMOTE SERVER CONFIGURED","App 0.1.0"]){
+  const later=swiftAssertion("XCTAssertTrue failed - Expected native state: "+label);
+  const same=journeyDiagnostic([...welcomePrefix,first,welcomeMiss,later,aFailed].join("\n"));
+  const split=journeyDiagnostic([...welcomePrefix,first,welcomeMiss,aFailed].join("\n"),first+"\n"+later);
+  for(const actual of [same,split]){
+   expect(actual.welcomeWaitResult).toBe("UNKNOWN");
+   expect(actual.stdout.firstKnownDiagnostic?.category).toBe("FRAMEWORK_XCTEST_ERROR");excluded(actual);
+  }
+ }
+ const other=swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back",20,"/unrelated.swift");
+ expect(journeyDiagnostic([...welcomePrefix,first,welcomeFound,other,aFailed].join("\n")).welcomeWaitResult).toBe("FOUND");
+});
+it("A-WELCOME never joins streams or attributes a later scenario to A",()=>{
+ const b="NALANDA_NATIVE_SCENARIO:BEGIN:B-invalid-pin",pass="NALANDA_NATIVE_SCENARIO:PASS:A-clean-launch";
+ for(const [out,err] of [
+  [[...welcomePrefix,aFailed],[welcomeMiss]],[[...welcomePrefix,welcomeMiss],[aFailed]],[[...welcomePrefix,welcomeMiss,aFailed],[welcomeMiss]],
+  [[...welcomePrefix,welcomeFound,pass,b,aFailed],[]],[[...welcomePrefix,welcomeMiss,aFailed],[b]],[[...welcomePrefix,welcomeFound,b,aFailed],[]]]){
+  const actual=journeyDiagnostic(out.join("\n"),err.join("\n"));expect(actual.welcomeWaitResult).toBe("UNKNOWN");excluded(actual);
+ }
+});
+it("A-WELCOME keeps success oversize and unbound input unavailable",()=>{
+ const trace=[...welcomePrefix,welcomeMiss,aFailed].join("\n");
+ expect(journeyDiagnostic(trace,"",true).welcomeWaitResult).toBe("UNKNOWN");
+ expect(journeyDiagnostic(trace,"",false,{...source,lineCount:0}).welcomeWaitResult).toBe("UNKNOWN");
+ const oversized={length:64*1024*1024+1,toString:()=>{throw Error("UNBOUNDED_DECODE");}} as unknown as Buffer;
+ expect(appleJourneyDiagnostic(oversized,Buffer.alloc(0),source,false).welcomeWaitResult).toBe("UNKNOWN");
+});
+it("A-WELCOME keeps the full Swift query assertion and emits only at the clean launch call",()=>{
+ const swift=readFileSync("apps/nalanda-cross-platform/tests/native/NativeJourney.swift","utf8");
+ const helper=swift.slice(swift.indexOf("func require("),swift.indexOf("func tap("));
+ expect(helper.match(/waitForExistence\(/g)).toHaveLength(1);
+ expect(helper).toContain("let found = text(value).waitForExistence(timeout: 30)");
+ expect(helper).toContain('if observeWelcome && value == "Welcome back"');
+ expect(helper).toContain('print(found ? "'+welcomeFound+'" : "'+welcomeMiss+'")');
+ expect(helper).toContain('XCTAssertTrue(found, "Expected native state: \\(value)", file: file, line: line)');
+ expect(helper.indexOf("waitForExistence(")).toBeLessThan(helper.indexOf("print(found"));
+ expect(helper.indexOf("print(found")).toBeLessThan(helper.indexOf("XCTAssertTrue(found"));
+ expect(swift).toContain('require("Welcome back", observeWelcome: observeCleanLaunch)');
+ expect(swift.match(/locked\(observeCleanLaunch: true\)/g)).toHaveLength(1);
+ expect(swift.match(/NALANDA_NATIVE_A_WELCOME_RETURN:/g)).toHaveLength(2);
+ expect(swift).toContain("continueAfterFailure = false");
+});
+
 it.each(aSteps)("A launch checkpoint observes only entry through %s",step=>{
  const trace=[aBegin,...aSteps.slice(0,aSteps.indexOf(step)+1).map(aEntry),secret,hostPath,pin,aFailed].join("\r\n");
  const actual=journeyDiagnostic(trace);
@@ -1212,7 +1307,10 @@ it.each([
 ] as const)("confirms a new exact nonpassword %s value before a later action",async(id,label,value)=>{
  let delivered=false,captures=0;const calls:string[][]=[];
  const a=new Android("source-only-adb","emulator-5580",root);
- a.captureTreeUsing(async()=>{captures++;return navigationFixtureTree(navigationFixtureField(id,label,{text:delivered?value:""}));});
+ a.captureTreeUsing(async()=>{captures++;return navigationFixtureTree(navigationFixtureField(id,label,{text:delivered?value:""}));},async field=>{
+  expect(delivered).toBe(true);expect(captures).toBe(1);
+  expect(field).toBe(id==="draft-purpose"?"DRAFT_PURPOSE":"DRAFT_AMOUNT");return "INTERACTIVE_IME" as const;
+ });
  a.run=async args=>{calls.push([...args]);if(args[2]==="text")delivered=true;return "";};
  await a.confirmedDraftInput(value,label);
  expect(captures).toBe(2);expect(calls.map(args=>args[2])).toEqual(["tap","text","keyevent"]);
@@ -1236,7 +1334,7 @@ it.each(["UNCHANGED","PRIVATE_MISMATCH","WRONG_FIELD","ABSENT","DUPLICATE","FORE
   if(condition==="DUPLICATE")body+=body;
   if(condition==="WRONG_FIELD")body=original+navigationFixtureField("draft-amount","Amount (₹)",{text:value});
   return navigationFixtureTree(body);
- });
+ },async()=>"INTERACTIVE_IME" as const);
  a.run=async args=>{calls.push([...args]);return "";};
  const error=await a.confirmedDraftInput(value,"Student, vendor or purpose").then(()=>{saveReached=true;throw Error("HARNESS_UNEXPECTED_PASS");},error=>error);
  const failure=a.failure(error);expect(saveReached).toBe(false);expect(captures).toBe(2);
@@ -1250,10 +1348,82 @@ it.each(["UNCHANGED","PRIVATE_MISMATCH","WRONG_FIELD","ABSENT","DUPLICATE","FORE
 });
 it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED"])("preserves primary readback failure without retry: %s",async code=>{
  let captures=0;const a=new Android("source-only-adb","emulator-5580",root);
- a.captureTreeUsing(async()=>{if(++captures===2)throw Error(code);return navigationFixtureTree(navigationFixtureField("draft-purpose","Student, vendor or purpose"));});a.run=async()=>"";
+ a.captureTreeUsing(async()=>{if(++captures===2)throw Error(code);return navigationFixtureTree(navigationFixtureField("draft-purpose","Student, vendor or purpose"));},async()=>"INTERACTIVE_IME" as const);a.run=async()=>"";
  const failure=await a.confirmedDraftInput("Synthetic purpose","Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>a.failure(error));
  expect(captures).toBe(2);expect(failure.cause).toBe(code==="QA_PROCESS_RETENTION_FAILED"?"PRIVATE_RETENTION_FAILED":"CHILD_GROUP_UNRECONCILED");excluded(failure);
 });
+
+// Synthetic F only. No real input, window or instrumentation. The clock stub models a stale response.
+type DraftGatePort=NonNullable<Parameters<Android["captureTreeUsing"]>[1]>;
+const imeFields=[
+ ["draft-purpose","Student, vendor or purpose","Synthetic purpose","DRAFT_PURPOSE"],
+ ["draft-amount","Amount (₹)","1.00","DRAFT_AMOUNT"],
+] as const;
+function imeFixture(field:readonly [string,typeof imeFields[number][1],string,string],port:DraftGatePort|undefined,options:{wrong?:boolean;failBack?:boolean}={}) {
+ const [id,label,value]=field,events:string[]=[];
+ const a=new Android("source-only-adb","emulator-5580",root);
+ let sent=false;
+ a.captureTreeUsing(async()=>{
+  events.push(sent?"read":"acquire");
+  return navigationFixtureTree(navigationFixtureField(id,label,{text:sent&&!options.wrong?value:""}));
+ },port);
+ a.run=async args=>{
+  events.push(args[2]==="keyevent"?args[3]:args[2]);
+  if(args[2]==="text")sent=true;
+  if(options.failBack&&args[2]==="keyevent")throw Error("QA_PROCESS_GROUP_UNRECONCILED");
+  return "";
+ };
+ const invoke=()=>a.confirmedDraftInput(value,label);
+ const failure=()=>invoke().then(()=>{throw Error("UNEXPECTED_IME_GATE_PASS");},error=>a.failure(error));
+ return {events,invoke,failure};
+}
+it.each(imeFields)("F-IME withholds Back without a reported IME and still confirms %s",async(id,label,value,key)=>{
+ const f=imeFixture([id,label,value,key],async field=>{
+  expect(field).toBe(key);f.events.push("metadata");return "WITHHOLD_BACK" as const;
+ });
+ await f.invoke();
+ expect(f.events).toEqual(["acquire","tap","text","metadata","read"]);
+});
+it("F-IME keeps exact field failure after withholding the key",async()=>{
+ const f=imeFixture(imeFields[1],async()=>"WITHHOLD_BACK" as const,{wrong:true});
+ const failure=await f.failure();
+ expect(failure).toMatchObject({predicate:"DRAFT_AMOUNT_INPUT_READBACK",lastMilestone:"DRAFT_AMOUNT_IME_BACK_WITHHELD",cause:"ANDROID_INPUT_VALUE_NOT_CONFIRMED"});
+ expect(f.events).toEqual(["acquire","tap","text","read"]);excluded(failure);
+});
+it.each(["ABSENT","NONCALLABLE"] as const)("F-IME refuses a %s metadata port before touching the form",async mode=>{
+ const f=imeFixture(imeFields[0],mode==="ABSENT"?undefined:true as unknown as DraftGatePort);
+ const failure=await f.failure();
+ expect(failure).toMatchObject({predicate:"F_IME_PORT_ACQUIRE",cause:"ANDROID_NATIVE_HINT_CAPTURE_REFUSED"});
+ expect(f.events).toEqual([]);excluded(failure);
+});
+it.each(["UNKNOWN","UNSETTLED","RETENTION","FAILED","EXPIRED"] as const)("F-IME denies a %s decision before Back or proof",async mode=>{
+ let time=1;
+ const now=vi.spyOn(performance,"now").mockImplementation(()=>time);
+ try {
+  const f=imeFixture(imeFields[0],async()=>{
+   f.events.push("metadata");
+   if(mode==="UNSETTLED")throw Error("QA_PROCESS_GROUP_UNRECONCILED");
+   if(mode==="RETENTION")throw Error("QA_PROCESS_RETENTION_FAILED");
+   if(mode==="FAILED")throw Error("ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+   if(mode==="UNKNOWN")return secret as unknown as "INTERACTIVE_IME";
+   time+=30_000;return "INTERACTIVE_IME" as const;
+  });
+  const failure=await f.failure();
+  expect(failure.predicate).toBe(mode==="EXPIRED"?"DRAFT_PURPOSE_IME_BACK_COMMAND":"DRAFT_PURPOSE_IME_METADATA_ACQUIRE");
+  expect(failure.cause).toBe(mode==="RETENTION"?"PRIVATE_RETENTION_FAILED":mode==="UNSETTLED"?"CHILD_GROUP_UNRECONCILED":"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+  expect(f.events).toEqual(["acquire","tap","text","metadata"]);excluded(failure);
+ } finally {now.mockRestore();}
+});
+it("F-IME consumes a positive decision once even if Back fails",async()=>{
+ const f=imeFixture(imeFields[1],async field=>{
+  expect(field).toBe("DRAFT_AMOUNT");f.events.push("metadata");return "INTERACTIVE_IME" as const;
+ },{failBack:true});
+ const failure=await f.failure();
+ expect(failure).toMatchObject({predicate:"DRAFT_AMOUNT_IME_BACK_COMMAND",cause:"CHILD_GROUP_UNRECONCILED"});
+ expect((await f.failure()).predicate).toBe("F_IME_PORT_ACQUIRE");
+ expect(f.events).toEqual(["acquire","tap","text","metadata","KEYCODE_BACK"]);excluded(failure);
+});
+
 it("keeps F refusal and zero queue mandatory after both exact draft-input confirmations",()=>{
  const source=readFileSync("apps/nalanda-cross-platform/tests/native/android.ts","utf8");const f=source.slice(source.indexOf('await record("F-remote-reference-draft-refusal"'),source.indexOf('await record("D-explicit-lock-and-os-background"'));
  expect(f).toContain('await a.confirmedDraftInput("Synthetic purpose", "Student, vendor or purpose")');expect(f).toContain('await a.confirmedDraftInput("1.00", "Amount (₹)")');

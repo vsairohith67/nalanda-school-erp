@@ -336,7 +336,7 @@ export function appleScenarioMarkers(stdout: Buffer, stderr: Buffer, processPass
 // process verdict or a cause replacement, and never expose raw messages/paths.
 export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:PublicSource,processPassed:boolean) {
   type Diagnostic={category:string;context:"A-clean-launch"|"UNKNOWN";state:"LOCKED"|"NO_REMOTE_PROFILE"|"VERSION"|"UNKNOWN";sourceBound:boolean};
-  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
+  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,welcomeWaitResult:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
   if(processPassed)return empty("NOT_APPLICABLE_PROCESS_PASSED");
   if(stdout.length+stderr.length>64*1024*1024)return empty("UNAVAILABLE_OUTPUT_LIMIT");
   if(source.relativePath!==swiftSource || !Number.isSafeInteger(source.lineCount) || source.lineCount<1 || source.lineCount>10000 || !/^(?:\/|[A-Za-z]:[\\/])/.test(source.absolutePath) || /[\r\n]/.test(source.absolutePath))return empty("UNKNOWN_SOURCE_BINDING");
@@ -351,12 +351,32 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   // between A BEGIN and the same stream's XCTest failure, never a verdict.
   const steps=["LAUNCH","WELCOME","ABSENCE","PROFILE","VERSION"] as const;
   let count=0,invalid=false,closed=false;
+  // A returned Boolean is independent of the first framework message and case verdict.
+  const welcome={value:"UNKNOWN" as "UNKNOWN"|"FOUND"|"NOT_FOUND",invalid:false,lockedFailure:false,laterFailure:false};
+  const sourceMessage=(raw:string)=>{
+    const at=/^(.+?):([0-9]+):(?:[0-9]+:)?\s*error:\s*-\[NativeJourney\.NativeJourney testNoRemoteJourney\] : (.*)$/.exec(raw);
+    return at && at[1]===source.absolutePath && Number(at[2])>=1 && Number(at[2])<=source.lineCount?at[3]:null;
+  };
+  const statePrefix="XCTAssertTrue failed - Expected native state: ";
   const parse=(stream:Buffer)=>{
     const lines=stream.toString("utf8").split(/\r?\n/);
     if(scenarioObservation==="A-clean-launch"){
       let active=false;
       for(const line of lines){
         if(line==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch")active=true;
+        // A contradictory source assertion can be masked by the first framework message.
+        // Either stream may veto a result. Only one ordered stream can supply it.
+        if(line.includes(statePrefix)){
+          const message=sourceMessage(line);
+          if(message===statePrefix+expectedStates.LOCKED)welcome.lockedFailure=true;
+          if(message===statePrefix+expectedStates.NO_REMOTE_PROFILE || message===statePrefix+expectedStates.VERSION)welcome.laterFailure=true;
+        }
+        if(line.includes("NALANDA_NATIVE_A_WELCOME_RETURN")){
+          if(!active || count!==2 || welcome.value!=="UNKNOWN")welcome.invalid=true;
+          else if(line==="NALANDA_NATIVE_A_WELCOME_RETURN:FOUND")welcome.value="FOUND";
+          else if(line==="NALANDA_NATIVE_A_WELCOME_RETURN:NOT_FOUND")welcome.value="NOT_FOUND";
+          else welcome.invalid=true;
+        }
         if(line.startsWith("NALANDA_NATIVE_A_STEP:")){
           if(!active || count>=steps.length || line!=="NALANDA_NATIVE_A_STEP:"+steps[count])invalid=true;
           else count++;
@@ -372,9 +392,8 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
       if(raw.startsWith("NALANDA_NATIVE_SCENARIO:")){activeA=protocolGood && raw==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch";continue;}
       const context=activeA?"A-clean-launch" as const:"UNKNOWN" as const;
       const record=(category:string,state:Diagnostic["state"]="UNKNOWN",sourceBound=false):Diagnostic=>({category,context,state,sourceBound});
-      const at=/^(.+?):([0-9]+):(?:[0-9]+:)?\s*error:\s*-\[NativeJourney\.NativeJourney testNoRemoteJourney\] : (.*)$/.exec(raw);
-      if(at && at[1]===source.absolutePath && Number(at[2])>=1 && Number(at[2])<=source.lineCount) {
-        const message=at[3];
+      const message=sourceMessage(raw);
+      if(message!==null) {
         if(activeA)for(const [state,label] of Object.entries(expectedStates))if(message==="XCTAssertTrue failed - Expected native state: "+label)return {firstKnownDiagnostic:record("XCTEST_EXPECTED_STATE_NOT_FOUND",state as Diagnostic["state"],true)};
         if(/^XCTAssertTrue failed(?: - [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCTEST_ASSERT_TRUE", "UNKNOWN",true)};
         if(/^XCTAssertFalse failed(?: - [^\r\n]*)?$/.test(message))return {firstKnownDiagnostic:record("XCTEST_ASSERT_FALSE","UNKNOWN",true)};
@@ -393,7 +412,10 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   };
   const out=parse(stdout),err=parse(stderr);
   const lastCleanLaunchStep=closed && !invalid && count>0 ? steps[count-1]??"UNKNOWN" : "UNKNOWN";
-  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,protocolStatus:protocol.status,stdout:out,stderr:err};
+  const contradiction=welcome.value==="NOT_FOUND" && (count!==2 || welcome.laterFailure) ||
+    welcome.value==="FOUND" && welcome.lockedFailure;
+  const welcomeWaitResult=closed && !invalid && !welcome.invalid && !contradiction ? welcome.value : "UNKNOWN";
+  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,welcomeWaitResult,protocolStatus:protocol.status,stdout:out,stderr:err};
 }
 export function nativeIdentity(input: {source: string; tree: string; packageHash: string; run: string|undefined; attempt: string|undefined}) {
   const sha = (v: string, n: number) => new RegExp(`^[a-f0-9]{${n}}$`).test(v) ? v : null;

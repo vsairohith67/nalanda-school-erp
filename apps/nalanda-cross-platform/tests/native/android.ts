@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { HelperStage } from "./android-hint-reader";
+import type { DraftField, DraftImeDecision, HelperStage } from "./android-hint-reader";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
 import { androidDraftSaveReport, androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
@@ -219,6 +219,8 @@ export function control(tree: UiNode[], label: string) {
   return actionable[0];
 }
 /** Actual ADB accessibility/input adapter. No WebView injection or invoke mock. */
+const uiCommandTimeoutMs=30_000;
+type DraftImeProbe=(field:DraftField)=>Promise<DraftImeDecision>;
 export class Android {
   private milestone:string|null=null;
   private queueDiscovery:QueueDiscovery|null=null;
@@ -232,6 +234,7 @@ export class Android {
   private lastChild:ReturnType<typeof processMetadata>|null=null;
   private lastChildCause:string|null=null;
   private treeCapture:(()=>Promise<string>)|null=null;
+  private draftImeProbe:DraftImeProbe|null=null;
   private hintCaptureFailed=false;
   private scenarioStarted=Date.now();
   private context:string[]=[];
@@ -291,14 +294,17 @@ export class Android {
   }
   check<T>(predicate:NamedPredicate,action:()=>T|Promise<T>){return this.step(predicate,action);}
   private fatal(error:unknown) {return this.hintCaptureFailed || ["PRIVATE_RETENTION_FAILED","CHILD_GROUP_UNRECONCILED"].includes(error instanceof AndroidFailure?error.diagnostic.cause:androidCause(error));}
-  captureTreeUsing(capture:()=>Promise<string>) {assert(this.treeCapture===null && this.successfulTrees===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");this.treeCapture=capture;}
+  captureTreeUsing(capture:()=>Promise<string>,draftIme?:DraftImeProbe) {
+    assert(this.treeCapture===null && this.successfulTrees===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+    this.treeCapture=capture;this.draftImeProbe=draftIme??null;
+  }
   constructor(readonly adb: string, readonly serial: string, readonly workspace: string, readonly observer?: ProducerProcessObserver) {
     assert(/^emulator-\d{4,5}$/.test(serial), "ANDROID_DISPOSABLE_EMULATOR_REQUIRED");
   }
   run(args: string[], helperStage?:HelperStage, rejectStderr=false) {
     let stderrBytes=0;
     const stage = helperStage ?? (args[0] === "install" ? "android-install" : args[0] === "uninstall" ? "android-uninstall" : "android-ui-command");
-    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: 30_000 }, this.workspace, undefined, r=>{stderrBytes=r.stderr.length;this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).then(stdout=>{assert(!rejectStderr || stderrBytes===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");if(args[0]==="shell"&&((args[1]==="input"&&["tap","text","keyevent"].includes(args[2]))||(args[1]==="am"&&["start","force-stop"].includes(args[2])&&args.some(value=>value===appId||value.startsWith(appId+"/")))))this.queueDiscovery=null;return stdout;}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
+    return producerProcess({ stage, tool: this.adb, args: ["-s", this.serial, ...args], timeoutMs: uiCommandTimeoutMs }, this.workspace, undefined, r=>{stderrBytes=r.stderr.length;this.lastChild=processMetadata(r);this.lastChildCause=childCause(r);this.unsettled ||=r.terminationFailed===true;return this.observer?.(r);}).then(stdout=>{assert(!rejectStderr || stderrBytes===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");if(args[0]==="shell"&&((args[1]==="input"&&["tap","text","keyevent"].includes(args[2]))||(args[1]==="am"&&["start","force-stop"].includes(args[2])&&args.some(value=>value===appId||value.startsWith(appId+"/")))))this.queueDiscovery=null;return stdout;}).catch(error=>{if(androidCause(error)==="CHILD_GROUP_UNRECONCILED")this.unsettled=true;throw error;});
   }
   async tree() {
     return this.step("UI_TREE",async()=>{
@@ -392,7 +398,7 @@ export class Android {
       await this.step(`CONTROL_${key}_ACTIVATE`,()=>this.run(["shell","input","tap",...bounds]));this.queueDiscovery=null;return;
     }
   }
-  async input(value: string, password = false, label: AndroidInputLabel = "Type ERASE LOCAL DRAFTS") {
+  private async typeInput(value:string,password:boolean,label:AndroidInputLabel) {
     const key=password?"PIN":androidInputKey(label);
     await this.step(`${key}_INPUT_VALIDATE`,()=>assert(key!=="UNKNOWN_INPUT" && /^[\w %.-]{1,120}$/.test(value), "ANDROID_TEST_INPUT_INVALID"));
     let tree=await this.step(`${key}_FIELD_ACQUIRE`,()=>this.tree()),fields=androidInputFields(tree,key);
@@ -410,14 +416,43 @@ export class Android {
     const bounds=await this.step(`${key}_FIELD_BOUNDS`,()=>center(fields[0]));
     await this.step(`${key}_FIELD_FOCUS`,()=>this.run(["shell", "input", "tap", ...bounds]));this.queueDiscovery=null;
     await this.step(`${key}_INPUT`,()=>this.run(["shell", "input", "text", value.replaceAll(" ", "%s")]));
+    return key;
+  }
+  async input(value: string, password = false, label: AndroidInputLabel = "Type ERASE LOCAL DRAFTS") {
+    const key=await this.typeInput(value,password,label);
     await this.step(`${key}_IME_DISMISS`,()=>this.run(["shell", "input", "keyevent", "KEYCODE_BACK"])); // dismiss actual IME
   }
   // F-only delivery precondition. Command exit is not confirmation of the field value.
   // Never publish either operand; one fresh capture, no retyping or new wait budget.
   async confirmedDraftInput(value:string,label:AndroidInputLabel) {
-    const key=androidInputKey(label);
-    await this.step("F_INPUT_KIND",()=>assert(key==="DRAFT_PURPOSE"||key==="DRAFT_AMOUNT","ANDROID_TEST_INPUT_INVALID"));
-    await this.input(value,false,label);
+    const key=await this.step<DraftField>("F_INPUT_KIND",()=>{
+      const field=androidInputKey(label);
+      assert(field==="DRAFT_PURPOSE"||field==="DRAFT_AMOUNT","ANDROID_TEST_INPUT_INVALID");
+      return field;
+    });
+    const probe=await this.step("F_IME_PORT_ACQUIRE",()=>{
+      const bound=this.draftImeProbe;
+      assert(this.treeCapture && typeof bound==="function" && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+      return bound;
+    });
+    await this.typeInput(value,false,label);
+    // One local decision only. A settled Back command is not evidence of dismissal.
+    const started=performance.now();
+    const decision=await this.step(`${key}_IME_METADATA_ACQUIRE`,async()=>{
+      try {
+        assert(!this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        const observed=await probe(key);
+        assert(observed==="INTERACTIVE_IME" || observed==="WITHHOLD_BACK","ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        return observed;
+      } catch(error) {this.hintCaptureFailed=true;throw error;}
+    });
+    await this.step(`${key}_IME_${decision==="INTERACTIVE_IME"?"BACK_COMMAND":"BACK_WITHHELD"}`,async()=>{
+      try {
+        const age=performance.now()-started;
+        assert(age>=0 && age<uiCommandTimeoutMs && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        if(decision==="INTERACTIVE_IME")await this.run(["shell","input","keyevent","KEYCODE_BACK"]);
+      } catch(error) {this.hintCaptureFailed=true;throw error;}
+    });
     await this.step(`${key}_INPUT_READBACK`,async()=>{
       const fresh=await this.tree(),fields=androidInputFields(fresh,key);
       assert(fields.length===1&&fields[0].enabled==="true","ANDROID_INPUT_VALUE_NOT_CONFIRMED");

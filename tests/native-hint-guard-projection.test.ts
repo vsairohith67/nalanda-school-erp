@@ -1,5 +1,7 @@
 // Pure request-bound protocol/helper controls. Every process port is a strict fake.
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Android } from "@/apps/nalanda-cross-platform/tests/native/android";
 import { expect, it, vi } from "vitest";
 import { AndroidHintReader, hintReaderComponent, hintReaderPackage, nativeHintGuards, parseHintBundle, projectNativeHintRefusal, type HintCaptureFailure } from "@/apps/nalanda-cross-platform/tests/native/android-hint-reader";
 
@@ -59,7 +61,7 @@ function privateFree(s: ReturnType<typeof fixture>) {
 }
 
 it("HINT-GUARD projects only known request-bound native refusal categories", () => {
-  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION"];
+  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION", "REQUEST_MODE", "ROOT_LOOKUP", "ROOT_MISSING", "ROOT_PACKAGE_LOOKUP", "ROOT_PACKAGE_MISSING", "ROOT_PACKAGE_COMPARISON", "ROOT_PACKAGE_MISMATCH", "IME_WINDOWS", "IME_WINDOW_SCOPE", "IME_APP_AUTHORITY", "IME_OTHER_WINDOW", "IME_AMBIGUOUS"];
   expect([...nativeHintGuards]).toEqual(expected);
   for (const guard of expected) expect(projectNativeHintRefusal(refusedFrame(guard), nonce)).toBe(guard);
 });
@@ -156,3 +158,161 @@ it("HINT-GUARD preserves the successful six-field protocol and one settled captu
   expect(s.reader.state.captureFailure).toBeUndefined(); expect(s.reader.state.captures).toBe(1); expect(s.reader.state.remote).toBe("SETTLED");
   expect(s.run).toHaveBeenCalledTimes(5); privateFree(s);
 }, 5000);
+
+// Test ports below generate only synthetic frames. The production helper owns the decision.
+const imeWire = "NPS_NATIVE_DRAFT_IME_V1";
+function imeFrame(request: string, result = "INTERACTIVE_IME") {
+  return [
+    `INSTRUMENTATION_RESULT: nps_protocol=${imeWire}`,
+    `INSTRUMENTATION_RESULT: nps_nonce=${request}`,
+    "INSTRUMENTATION_RESULT: nps_status=PASS",
+    `INSTRUMENTATION_RESULT: nps_ime=${result}`,
+    "INSTRUMENTATION_CODE: -1", "",
+  ].join("\n");
+}
+function imeReader(options: {
+  frame?: (request:string)=>string; tree?: ()=>string;
+  fault?: "HOST"|"IDENTITY"|"PROCESS"|"AFTER_PROCESS";
+} = {}) {
+  const events:string[]=[], requests:string[]=[];
+  let final=false;
+  const run=vi.fn(async(args:string[],stage?:string,strict?:boolean)=>{
+    if (args[2]==="instrument") {
+      const request=args[7];
+      expect(request).toMatch(/^[a-f0-9]{32}$/);
+      const prefix=["shell","am","instrument","-w","-r","-e","nonce",request];
+      const ime=args[8]==="-e";
+      expect(args).toEqual([...prefix,...(ime?["-e","nps_request",imeWire]:[]),hintReaderComponent]);
+      expect(stage).toBeUndefined();
+      if(ime)expect(strict).toBe(true);
+      requests.push(request);
+      events.push(ime?"metadata":"tree");
+      return ime?(options.frame??imeFrame)(request):passFrame(options.tree?.()??xml,request);
+    }
+    const command=args.join(" ");
+    if(command===`shell pm path ${hintReaderPackage}`)return options.fault==="IDENTITY"?canary:`package:${apkPath}`;
+    if(command===`shell sha256sum ${apkPath}`)return `${artifactHash}  ${apkPath}`;
+    if(command===`shell am force-stop ${hintReaderPackage}`)return "";
+    if(command==="shell ps -A -o NAME"){
+      expect(strict).toBe(true);events.push("ps");final=true;
+      return "NAME\n"+(options.fault==="PROCESS"?hintReaderPackage:"synthetic.other")+"\n";
+    }
+    throw Error("UNEXPECTED_IME_HELPER_COMMAND");
+  });
+  const reader=new AndroidHintReader(run,()=>options.fault!=="HOST"&&!(final&&options.fault==="AFTER_PROCESS"),{apk:"UNUSED_FAKE",sha256:artifactHash});
+  Object.assign(reader.state,{absent:true,installed:true,hashVerified:true,installAttempts:1,captures:1,remote:"SETTLED"});
+  return {reader,run,requests,events};
+}
+function imePrivateFree(f:ReturnType<typeof imeReader>){
+  for(const raw of [canary,apkPath,"<hierarchy",hintReaderPackage,"nps_payload","Synthetic purpose",...f.requests]){
+    expect(JSON.stringify(f.reader.state)).not.toContain(raw);
+  }
+}
+it.each(["INTERACTIVE_IME","WITHHOLD_BACK"] as const)("F-IME binds %s to settled metadata between the two real tree decodes",async decision=>{
+  let typed=false;
+  const f=imeReader({
+    frame:request=>imeFrame(request,decision),
+    tree:()=>xml.replace("android.widget.TextView","android.widget.EditText").replace('resource-id=""','resource-id="draft-purpose"')
+      .replace('hint=""','hint="Student, vendor or purpose"').replace("SYNTHETIC_DISPLAY",typed?"Synthetic purpose":""),
+  });
+  f.reader.state.captures=0;f.reader.state.remote="NOT_EXECUTED";
+  const a=new Android("synthetic-adb","emulator-5580",process.cwd());
+  a.captureTreeUsing(()=>f.reader.capture(),field=>f.reader.draftIme(field));
+  a.run=async args=>{
+    expect(args.slice(0,2)).toEqual(["shell","input"]);
+    f.events.push(args[2]==="keyevent"?args[3]:args[2]);
+    if(args[2]==="text")typed=true;
+    return "";
+  };
+  await a.confirmedDraftInput("Synthetic purpose","Student, vendor or purpose");
+  expect(f.events).toEqual(["tree","ps","tap","text","metadata","ps",...(decision==="INTERACTIVE_IME"?["KEYCODE_BACK"]:[]),"tree","ps"]);
+  expect(new Set(f.requests).size).toBe(3);
+  expect(f.reader.state).toMatchObject({captures:2,remote:"SETTLED"});
+  expect(f.reader.state.captureFailure).toBeUndefined();imePrivateFree(f);
+},5000);
+it("F-IME rejects stale mixed malformed and payload-bearing metadata without retry",async()=>{
+  const bad=[
+    (n:string)=>imeFrame(n===nonce?"1".repeat(32):nonce),
+    (n:string)=>imeFrame(n,canary),
+    (n:string)=>passFrame(xml,n),
+    (n:string)=>imeFrame(n).replace(imeWire,"NPS_NATIVE_HINT_TREE_V1"),
+    (n:string)=>imeFrame(n).replace("nps_status=PASS","nps_status=REFUSED"),
+    (n:string)=>imeFrame(n).replace("INSTRUMENTATION_CODE: -1","INSTRUMENTATION_CODE: 0"),
+    (n:string)=>imeFrame(n).replace("INSTRUMENTATION_CODE: -1",""),
+    (n:string)=>imeFrame(n).replace("INSTRUMENTATION_CODE: -1","INSTRUMENTATION_RESULT: nps_ime=WITHHOLD_BACK\nINSTRUMENTATION_CODE: -1"),
+    (n:string)=>imeFrame(n)+"INSTRUMENTATION_CODE: -1\n",
+    (n:string)=>imeFrame(n)+"INSTRUMENTATION_RESULT: nps_payload="+canary,
+    (n:string)=>"INSTRUMENTATION_RESULT: nps_title="+canary+"\n"+imeFrame(n),
+    (n:string)=>imeFrame(n)+"\n".repeat(1025),
+  ];
+  for(const frame of bad){
+    const f=imeReader({frame});
+    await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+    expect(f.reader.state.captureFailure).toEqual({stage:"BUNDLE",guard:"FINAL_FRAME"});
+    expect(f.reader.state.remote).toBe("UNKNOWN");expect(f.reader.state.captures).toBe(1);
+    expect(f.events).toEqual(["metadata"]);expect(f.run).toHaveBeenCalledTimes(1);imePrivateFree(f);
+  }
+  expect(()=>parseHintBundle(imeFrame(nonce),nonce)).toThrow(refusal);
+},5000);
+it("F-IME retains root and window refusals without claiming input or a disclosive result",async()=>{
+  for(const tag of ["ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_LOOKUP","ROOT_PACKAGE_MISSING","ROOT_PACKAGE_COMPARISON","ROOT_PACKAGE_MISMATCH","WINDOW_OWNERSHIP","ROOT_VISIBILITY","IME_WINDOWS","IME_WINDOW_SCOPE","IME_APP_AUTHORITY","IME_OTHER_WINDOW","IME_AMBIGUOUS"]) {
+    const f=imeReader({frame:n=>refusedFrame(tag,n).replace("NPS_NATIVE_HINT_TREE_V1",imeWire)});
+    await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+    expect(f.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard:tag});
+    expect(f.events).toEqual(["metadata"]);expect(f.reader.state.remote).toBe("UNKNOWN");imePrivateFree(f);
+  }
+},5000);
+it.each(["HOST","IDENTITY","PROCESS","AFTER_PROCESS"] as const)("F-IME withholds authority on %s settlement refusal",async fault=>{
+  const f=imeReader({fault});
+  await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+  expect(f.requests).toHaveLength(fault==="HOST"?0:1);
+  const guard={HOST:"ADMISSION",IDENTITY:"INSTALLED_IDENTITY",PROCESS:"PROCESS_ABSENCE",AFTER_PROCESS:"HOST_SETTLEMENT"}[fault];
+  expect(f.reader.state.captureFailure).toMatchObject({guard});expect(f.reader.state.captures).toBe(1);imePrivateFree(f);
+},5000);
+it("F-IME propagates the original primary process error with no fallback",async()=>{
+  const error=Error("QA_PROCESS_RETENTION_FAILED"),f=imeReader({frame:()=>{throw error;}});
+  await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toBe(error);
+  expect(f.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"INSTRUMENTATION_OPERATION"});
+  expect(f.events).toEqual(["metadata"]);imePrivateFree(f);
+},5000);
+it("F-IME shares the invocation ceiling without charging metadata as a successful tree",async()=>{
+  const f=imeReader();f.reader.state.captures=998;
+  await expect(f.reader.draftIme("DRAFT_PURPOSE")).resolves.toBe("INTERACTIVE_IME");
+  await expect(f.reader.capture()).resolves.toBe(xml);
+  await expect(f.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  await expect(f.reader.capture()).rejects.toThrow(refusal);
+  expect(f.reader.state.captures).toBe(999);expect(f.requests).toHaveLength(2);imePrivateFree(f);
+},5000);
+it("F-IME requires ordered requests separated by new verified trees and never reuses a result",async()=>{
+  const first=imeReader();
+  await expect(first.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  expect(first.run).not.toHaveBeenCalled();
+  const consecutive=imeReader();
+  await consecutive.reader.draftIme("DRAFT_PURPOSE");
+  await expect(consecutive.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  expect(consecutive.requests).toHaveLength(1);
+  const f=imeReader({frame:n=>imeFrame(n,"WITHHOLD_BACK")});
+  await expect(f.reader.draftIme("DRAFT_PURPOSE")).resolves.toBe("WITHHOLD_BACK");
+  await f.reader.capture();
+  await expect(f.reader.draftIme("DRAFT_AMOUNT")).resolves.toBe("WITHHOLD_BACK");
+  await f.reader.capture();
+  await expect(f.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  expect(f.requests).toHaveLength(4);expect(new Set(f.requests).size).toBe(4);imePrivateFree(f);
+},5000);
+it("F-IME Java source restricts the probe to the unique current app and touchable IME metadata",()=>{
+  const java=readFileSync("apps/nalanda-cross-platform/tests/native/android-hint-reader/SnapshotInstrumentation.java","utf8");
+  const method=java.slice(java.indexOf("private String draftIme("),java.indexOf("private void node("));
+  expect(method.match(/\.getWindows\(\)/g)).toHaveLength(1);
+  expect(method.match(/\.getRoot\(/g)).toHaveLength(1);
+  for(const check of ["row.getDisplayId() == Display.DEFAULT_DISPLAY","seen.add(row.getId())","row.getLayer() < previousLayer","row.getRegionInScreen(visible)","Region.Op.DIFFERENCE",
+    "app == null && row.isActive() && row.isFocused() && !visible.isEmpty()","!row.isActive() && !row.isFocused()","ime == null && !visible.isEmpty()","ime.getLayer() > app.getLayer()",
+    "candidate = app.getRoot(0)","requireProductRoot(candidate)","candidate.getWindowId() == app.getId()","candidate.isVisibleToUser()",'return ime == null ? "WITHHOLD_BACK" : "INTERACTIVE_IME"']){
+    expect(method).toContain(check);
+  }
+  expect(method).not.toMatch(/getTitle|getChild|getText|getHintText|getContentDescription|getRootInActiveWindow|putString|injectInputEvent|executeShellCommand|sleep\(/);
+  const branch=java.slice(java.indexOf("if (imeRequest)"),java.indexOf("root = automation.getRootInActiveWindow()"));
+  expect(branch).toContain("draftIme(automation)");expect(branch).toContain("return;");
+  expect(branch).not.toMatch(/getText|getTitle|getChild|nps_payload|node\(/);
+  const host=readFileSync("apps/nalanda-cross-platform/tests/native/execute.ts","utf8");
+  expect(host).toContain("a.captureTreeUsing(()=>hintReader!.capture(),field=>hintReader!.draftIme(field))");
+});
