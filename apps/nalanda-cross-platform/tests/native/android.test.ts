@@ -57,7 +57,8 @@ function fieldAdapter(tree: Record<string,string>[]) {
   const adapter=new Android("fixture-only-adb","emulator-5580",".");const calls:string[][]=[];
   const escape=(value:string)=>value.replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;");
   const xml="<hierarchy>"+tree.map(node=>"<node "+Object.entries(node).map(([key,value])=>key+'="'+escape(value)+'"').join(" ")+"/>").join("")+"</hierarchy>";
-  adapter.run=async args=>{calls.push(args);return args.includes("cat")?xml:"";};
+  adapter.captureTreeUsing(async()=>xml, async()=>"INTERACTIVE_IME" as const);
+  adapter.run=async args=>{calls.push(args);return "";};
   return {adapter,calls};
 }
 for(const contract of fieldContracts) {
@@ -97,7 +98,7 @@ it("defaults reset to its explicit semantic label and refuses arbitrary selector
 });
 it.each(["duplicate","foreign","wrong class"])("keeps PIN field package/class/password uniqueness for %s",async condition=>{
  const pin=fieldNode({password:"true",text:"12345678"});const tree=condition==="duplicate"?[pin,pin]:[{...pin,...(condition==="foreign"?{package:"foreign.app"}:{class:"android.widget.TextView"})}];const {adapter,calls}=fieldAdapter(tree);
- await expect(adapter.input("12345678",true)).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);expect(JSON.stringify(androidState(tree))).not.toContain("12345678");
+ await expect(adapter.input("12345678",true,undefined,"B_SHORT")).rejects.toThrow("ANDROID_FINITE_PREDICATE_FAILED");expect(calls.some(args=>args[1]==="input")).toBe(false);expect(JSON.stringify(androidState(tree))).not.toContain("12345678");
 });
 
 // API35 AOSP dump omits hint; these counts diagnose channels, NEVER select text.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { DraftField, DraftImeDecision, HelperStage } from "./android-hint-reader";
+import type { DraftField, PinImeSlot, TextImeDecision, TextImeSlot, HelperStage } from "./android-hint-reader";
 import { producerProcess, type ProducerProcessObserver } from "../../../../scripts/portable/producer-process";
 import { androidDraftSaveReport, androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
@@ -243,7 +243,8 @@ export function control(tree: UiNode[], label: string) {
 }
 /** Actual ADB accessibility/input adapter. No WebView injection or invoke mock. */
 const uiCommandTimeoutMs=30_000;
-type DraftImeProbe=(field:DraftField)=>Promise<DraftImeDecision>;
+type TextImeProbe=(slot:TextImeSlot)=>Promise<TextImeDecision>;
+const pinImeSlots:readonly PinImeSlot[]=["B_SHORT","C_UNLOCK","D_LOCK","D_RESUME","E_WRONG","E_COLD","G_CANCEL","G_NEW","G_COLD"];
 export class Android {
   private milestone:string|null=null;
   private queueDiscovery:QueueDiscovery|null=null;
@@ -259,7 +260,7 @@ export class Android {
   private lastChild:ReturnType<typeof processMetadata>|null=null;
   private lastChildCause:string|null=null;
   private treeCapture:(()=>Promise<string>)|null=null;
-  private draftImeProbe:DraftImeProbe|null=null;
+  private textImeProbe:TextImeProbe|null=null;
   private hintCaptureFailed=false;
   private scenarioStarted=Date.now();
   private context:string[]=[];
@@ -319,9 +320,9 @@ export class Android {
   }
   check<T>(predicate:NamedPredicate,action:()=>T|Promise<T>){return this.step(predicate,action);}
   private fatal(error:unknown) {return this.hintCaptureFailed || ["PRIVATE_RETENTION_FAILED","CHILD_GROUP_UNRECONCILED"].includes(error instanceof AndroidFailure?error.diagnostic.cause:androidCause(error));}
-  captureTreeUsing(capture:()=>Promise<string>,draftIme?:DraftImeProbe) {
+  captureTreeUsing(capture:()=>Promise<string>,ime?:TextImeProbe) {
     assert(this.treeCapture===null && this.successfulTrees===0,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
-    this.treeCapture=capture;this.draftImeProbe=draftIme??null;
+    this.treeCapture=capture;this.textImeProbe=ime??null;
   }
   constructor(readonly adb: string, readonly serial: string, readonly workspace: string, readonly observer?: ProducerProcessObserver) {
     assert(/^emulator-\d{4,5}$/.test(serial), "ANDROID_DISPOSABLE_EMULATOR_REQUIRED");
@@ -468,9 +469,27 @@ export class Android {
     await this.step(`${key}_INPUT`,()=>this.run(["shell", "input", "text", value.replaceAll(" ", "%s")]));
     return key;
   }
-  async input(value: string, password = false, label: AndroidInputLabel = "Type ERASE LOCAL DRAFTS") {
+  protected get boundImeProbe():TextImeProbe|null {
+    return this.treeCapture ? this.textImeProbe : null;
+  }
+  private requireImeProbe() {
+    const bound=this.boundImeProbe;
+    assert(typeof bound==="function" && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+    return bound;
+  }
+  async input(value:string,password=false,label:AndroidInputLabel="Type ERASE LOCAL DRAFTS",pinSlot?:PinImeSlot) {
+    const kind=password?"PIN":androidInputKey(label);
+    const {probe,slot}=await this.step<{probe:TextImeProbe;slot:TextImeSlot}>(`${kind}_IME_PORT_ACQUIRE`,()=>{
+      const probe=this.requireImeProbe();
+      if(password) {
+        assert(pinSlot!==undefined && pinImeSlots.includes(pinSlot),"ANDROID_TEST_INPUT_INVALID");
+        return {probe,slot:pinSlot};
+      }
+      assert(pinSlot===undefined && (kind==="RESET_CONFIRMATION" || kind==="DRAFT_PURPOSE" || kind==="DRAFT_AMOUNT"),"ANDROID_TEST_INPUT_INVALID");
+      return {probe,slot:kind};
+    });
     const key=await this.typeInput(value,password,label);
-    await this.step(`${key}_IME_DISMISS`,()=>this.run(["shell", "input", "keyevent", "KEYCODE_BACK"])); // dismiss actual IME
+    await this.afterText(key,slot,probe);
   }
   // F-only delivery precondition. Command exit is not confirmation of the field value.
   // Never publish either operand; one fresh capture, no retyping or new wait budget.
@@ -480,34 +499,35 @@ export class Android {
       assert(field==="DRAFT_PURPOSE"||field==="DRAFT_AMOUNT","ANDROID_TEST_INPUT_INVALID");
       return field;
     });
-    const probe=await this.step("F_IME_PORT_ACQUIRE",()=>{
-      const bound=this.draftImeProbe;
-      assert(this.treeCapture && typeof bound==="function" && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
-      return bound;
-    });
+    const probe=await this.step("F_IME_PORT_ACQUIRE",()=>this.requireImeProbe());
     await this.typeInput(value,false,label);
-    // One local decision only. A settled Back command is not evidence of dismissal.
-    const started=performance.now();
-    const decision=await this.step(`${key}_IME_METADATA_ACQUIRE`,async()=>{
-      try {
-        assert(!this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
-        const observed=await probe(key);
-        assert(observed==="INTERACTIVE_IME" || observed==="WITHHOLD_BACK","ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
-        return observed;
-      } catch(error) {this.hintCaptureFailed=true;throw error;}
-    });
-    await this.step(`${key}_IME_${decision==="INTERACTIVE_IME"?"BACK_COMMAND":"BACK_WITHHELD"}`,async()=>{
-      try {
-        const age=performance.now()-started;
-        assert(age>=0 && age<uiCommandTimeoutMs && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
-        if(decision==="INTERACTIVE_IME")await this.run(["shell","input","keyevent","KEYCODE_BACK"]);
-      } catch(error) {this.hintCaptureFailed=true;throw error;}
-    });
+    await this.afterText(key,key,probe);
     await this.step(`${key}_INPUT_READBACK`,async()=>{
       const fresh=await this.tree(),fields=androidInputFields(fresh,key);
       assert(fields.length===1&&fields[0].enabled==="true","ANDROID_INPUT_VALUE_NOT_CONFIRMED");
       center(fields[0]);
       assert(fields[0].text===value,"ANDROID_INPUT_VALUE_NOT_CONFIRMED");
+    });
+  }
+  private async afterText(key:string,slot:TextImeSlot,probe:TextImeProbe) {
+    // One local decision only. A settled Back command is not evidence of dismissal.
+    const started=performance.now();
+    const decision=await this.step(`${key}_IME_METADATA_ACQUIRE`,async()=>{
+      try {
+        assert(!this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        const observed=await probe(slot);
+        assert(observed==="INTERACTIVE_IME" || observed==="WITHHOLD_BACK","ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        return observed;
+      } catch(error) {this.hintCaptureFailed=true;throw error;}
+    });
+    // Retain the generic command-stage name only for an actual Back attempt.
+    const action=decision==="WITHHOLD_BACK"?"BACK_WITHHELD":key==="PIN"||key==="RESET_CONFIRMATION"?"DISMISS":"BACK_COMMAND";
+    await this.step(`${key}_IME_${action}`,async()=>{
+      try {
+        const age=performance.now()-started;
+        assert(age>=0 && age<uiCommandTimeoutMs && !this.unsettled && !this.hintCaptureFailed,"ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+        if(decision==="INTERACTIVE_IME")await this.run(["shell","input","keyevent","KEYCODE_BACK"]);
+      } catch(error) {this.hintCaptureFailed=true;throw error;}
     });
   }
   async launch() {
@@ -534,7 +554,7 @@ export class Android {
       return headings.length===1&&fields.length===1;
     },predicate,undefined,budget));
   }
-  async unlock(pin: string) { await this.input(pin, true); await this.tap("Unlock app"); await this.text("Workspace"); await this.tap("Workspace"); await this.text("Recent drafts"); }
+  async unlock(pin: string,slot:Exclude<PinImeSlot,"B_SHORT"|"E_WRONG">) { await this.input(pin,true,undefined,slot); await this.tap("Unlock app"); await this.text("Workspace"); await this.tap("Workspace"); await this.text("Recent drafts"); }
 }
 
 export async function journey(a: Android, pin: string, record: (id: string, action: () => Promise<void>) => Promise<void>) {
@@ -542,7 +562,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
   await record("B-invalid-pin", async () => {
     const t = await a.locked();
     await a.check("B_EMPTY_UNLOCK_DISABLED",()=>assert(t.some(n => n.package === appId && (n.text === "Unlock app" || n["content-desc"] === "Unlock app") && n.enabled === "false")));
-    await a.input("123", true);
+    await a.input("123", true,undefined,"B_SHORT");
     const invalid = await a.check("B_SHORT_STATE_ACQUIRE",()=>a.wait(()=>true,"B_SHORT_STATE_ACQUIRE"));
     await a.check("B_SHORT_UNLOCK_DISABLED",()=>assert(invalid.some(n => n.package === appId && (n.text === "Unlock app" || n["content-desc"] === "Unlock app") && n.enabled === "false")));
     await a.run(["shell", "am", "force-stop", appId]); await a.launch(); // empty PIN after real cold start
@@ -550,7 +570,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
   await record("C-local-vault-empty", async () => {
     // B starts a fresh activity. am start -W does not establish the WebView form's readiness.
     await a.check("C_LOCKED_FORM_READY",()=>a.locked());
-    await a.unlock(pin); await a.text("0 items"); await a.text("No remote server is configured.");
+    await a.unlock(pin,"C_UNLOCK"); await a.text("0 items"); await a.text("No remote server is configured.");
   });
   await record("F-remote-reference-draft-refusal", async () => {
     await a.tap("Security");
@@ -566,22 +586,22 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
     } catch(error) { await a.observeDraftSaveFailure(error); throw error; }
   });
   await record("D-explicit-lock-and-os-background", async () => {
-    await a.tap("Lock"); await a.locked(); await a.unlock(pin);
-    await a.run(["shell", "input", "keyevent", "KEYCODE_HOME"]); await a.launch(); await a.locked(); await a.unlock(pin);
+    await a.tap("Lock"); await a.locked(); await a.unlock(pin,"D_LOCK");
+    await a.run(["shell", "input", "keyevent", "KEYCODE_HOME"]); await a.launch(); await a.locked(); await a.unlock(pin,"D_RESUME");
   });
   await record("E-cold-restart-wrong-pin", async () => {
     await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.locked();
-    await a.input(pin === "31415926" ? "27182818" : "31415926", true); await a.tap("Unlock app"); await a.text("App PIN was not accepted."); await a.locked();
+    await a.input(pin === "31415926" ? "27182818" : "31415926", true,undefined,"E_WRONG"); await a.tap("Unlock app"); await a.text("App PIN was not accepted."); await a.locked();
     // Relaunch clears the typed field, not the genuine failed-attempt counter.
-    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(pin);
+    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(pin,"E_COLD");
   });
   await record("G-reset-cancel-confirm", async () => {
     await a.tap("Security"); await a.tap("Reset app data"); await a.tap("Cancel"); await a.text("Reset app data");
-    await a.tap("Lock"); await a.locked(); await a.unlock(pin); // cancellation preserved the vault
+    await a.tap("Lock"); await a.locked(); await a.unlock(pin,"G_CANCEL"); // cancellation preserved the vault
     await a.tap("Security"); await a.tap("Reset app data"); await a.input("ERASE LOCAL DRAFTS"); await a.tap("Erase this app's local data"); await a.locked();
     const replacement=pin === "31415926" ? "27182818" : "31415926";
-    await a.unlock(replacement); await a.text("0 items"); // unlock awaits the real reset barrier
-    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(replacement); await a.text("0 items");
+    await a.unlock(replacement,"G_NEW"); await a.text("0 items"); // unlock awaits the real reset barrier
+    await a.run(["shell", "am", "force-stop", appId]); await a.launch(); await a.lockedForm(); await a.unlock(replacement,"G_COLD"); await a.text("0 items");
   });
   await record("H-platform-accessibility-layout",async()=>{
     await a.tap("Lock");await a.locked();

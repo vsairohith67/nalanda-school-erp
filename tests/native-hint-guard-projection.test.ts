@@ -201,7 +201,17 @@ function imeReader(options: {
   });
   const reader=new AndroidHintReader(run,()=>options.fault!=="HOST"&&!(final&&options.fault==="AFTER_PROCESS"),{apk:"UNUSED_FAKE",sha256:artifactHash});
   Object.assign(reader.state,{absent:true,installed:true,hashVerified:true,installAttempts:1,captures:1,remote:"SETTLED"});
-  return {reader,run,requests,events};
+  return {reader,run,requests,events,arm:(next:typeof options)=>{ options=next;final=false; }};
+}
+// Enter F through the real host order. Arm faults only after the prefix has settled.
+async function draftImeReader(options:Parameters<typeof imeReader>[0]={}){
+  const f=imeReader();
+  await f.reader.imeAfterText("B_SHORT");await f.reader.capture();
+  await f.reader.imeAfterText("C_UNLOCK");await f.reader.capture();
+  expect(f.events).toEqual(["metadata","ps","tree","ps","metadata","ps","tree","ps"]);
+  expect(new Set(f.requests).size).toBe(4);expect(f.reader.state.captures).toBe(3);
+  f.arm(options);f.events.length=0;f.requests.length=0;f.run.mockClear();
+  return f;
 }
 function imePrivateFree(f:ReturnType<typeof imeReader>){
   for(const raw of [canary,apkPath,"<hierarchy",hintReaderPackage,"nps_payload","Synthetic purpose",...f.requests]){
@@ -210,14 +220,14 @@ function imePrivateFree(f:ReturnType<typeof imeReader>){
 }
 it.each(["INTERACTIVE_IME","WITHHOLD_BACK"] as const)("F-IME binds %s to settled metadata between the two real tree decodes",async decision=>{
   let typed=false;
-  const f=imeReader({
+  const f=await draftImeReader({
     frame:request=>imeFrame(request,decision),
     tree:()=>xml.replace("android.widget.TextView","android.widget.EditText").replace('resource-id=""','resource-id="draft-purpose"')
       .replace('hint=""','hint="Student, vendor or purpose"').replace("SYNTHETIC_DISPLAY",typed?"Synthetic purpose":""),
   });
-  f.reader.state.captures=0;f.reader.state.remote="NOT_EXECUTED";
+  const initial=f.reader.state.captures;
   const a=new Android("synthetic-adb","emulator-5580",process.cwd());
-  a.captureTreeUsing(()=>f.reader.capture(),field=>f.reader.draftIme(field));
+  a.captureTreeUsing(()=>f.reader.capture(),field=>f.reader.imeAfterText(field));
   a.run=async args=>{
     expect(args.slice(0,2)).toEqual(["shell","input"]);
     f.events.push(args[2]==="keyevent"?args[3]:args[2]);
@@ -227,7 +237,7 @@ it.each(["INTERACTIVE_IME","WITHHOLD_BACK"] as const)("F-IME binds %s to settled
   await a.confirmedDraftInput("Synthetic purpose","Student, vendor or purpose");
   expect(f.events).toEqual(["tree","ps","tap","text","metadata","ps",...(decision==="INTERACTIVE_IME"?["KEYCODE_BACK"]:[]),"tree","ps"]);
   expect(new Set(f.requests).size).toBe(3);
-  expect(f.reader.state).toMatchObject({captures:2,remote:"SETTLED"});
+  expect(f.reader.state).toMatchObject({captures:initial+2,remote:"SETTLED"});
   expect(f.reader.state.captureFailure).toBeUndefined();imePrivateFree(f);
 },5000);
 it("F-IME rejects stale mixed malformed and payload-bearing metadata without retry",async()=>{
@@ -246,57 +256,57 @@ it("F-IME rejects stale mixed malformed and payload-bearing metadata without ret
     (n:string)=>imeFrame(n)+"\n".repeat(1025),
   ];
   for(const frame of bad){
-    const f=imeReader({frame});
-    await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+    const f=await draftImeReader({frame});
+    await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).rejects.toThrow(refusal);
     expect(f.reader.state.captureFailure).toEqual({stage:"BUNDLE",guard:"FINAL_FRAME"});
-    expect(f.reader.state.remote).toBe("UNKNOWN");expect(f.reader.state.captures).toBe(1);
+    expect(f.reader.state.remote).toBe("UNKNOWN");expect(f.reader.state.captures).toBe(3);
     expect(f.events).toEqual(["metadata"]);expect(f.run).toHaveBeenCalledTimes(1);imePrivateFree(f);
   }
   expect(()=>parseHintBundle(imeFrame(nonce),nonce)).toThrow(refusal);
 },5000);
 it("F-IME retains root and window refusals without claiming input or a disclosive result",async()=>{
   for(const tag of ["ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_LOOKUP","ROOT_PACKAGE_MISSING","ROOT_PACKAGE_COMPARISON","ROOT_PACKAGE_MISMATCH","WINDOW_OWNERSHIP","ROOT_VISIBILITY","IME_WINDOWS","IME_WINDOW_SCOPE","IME_APP_AUTHORITY","IME_OTHER_WINDOW","IME_AMBIGUOUS"]) {
-    const f=imeReader({frame:n=>refusedFrame(tag,n).replace("NPS_NATIVE_HINT_TREE_V1",imeWire)});
-    await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+    const f=await draftImeReader({frame:n=>refusedFrame(tag,n).replace("NPS_NATIVE_HINT_TREE_V1",imeWire)});
+    await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).rejects.toThrow(refusal);
     expect(f.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard:tag});
     expect(f.events).toEqual(["metadata"]);expect(f.reader.state.remote).toBe("UNKNOWN");imePrivateFree(f);
   }
 },5000);
 it.each(["HOST","IDENTITY","PROCESS","AFTER_PROCESS"] as const)("F-IME withholds authority on %s settlement refusal",async fault=>{
-  const f=imeReader({fault});
-  await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toThrow(refusal);
+  const f=await draftImeReader({fault});
+  await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).rejects.toThrow(refusal);
   expect(f.requests).toHaveLength(fault==="HOST"?0:1);
   const guard={HOST:"ADMISSION",IDENTITY:"INSTALLED_IDENTITY",PROCESS:"PROCESS_ABSENCE",AFTER_PROCESS:"HOST_SETTLEMENT"}[fault];
-  expect(f.reader.state.captureFailure).toMatchObject({guard});expect(f.reader.state.captures).toBe(1);imePrivateFree(f);
+  expect(f.reader.state.captureFailure).toMatchObject({guard});expect(f.reader.state.captures).toBe(3);imePrivateFree(f);
 },5000);
 it("F-IME propagates the original primary process error with no fallback",async()=>{
-  const error=Error("QA_PROCESS_RETENTION_FAILED"),f=imeReader({frame:()=>{throw error;}});
-  await expect(f.reader.draftIme("DRAFT_PURPOSE")).rejects.toBe(error);
+  const error=Error("QA_PROCESS_RETENTION_FAILED"),f=await draftImeReader({frame:()=>{throw error;}});
+  await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).rejects.toBe(error);
   expect(f.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"INSTRUMENTATION_OPERATION"});
   expect(f.events).toEqual(["metadata"]);imePrivateFree(f);
 },5000);
 it("F-IME shares the invocation ceiling without charging metadata as a successful tree",async()=>{
-  const f=imeReader();f.reader.state.captures=998;
-  await expect(f.reader.draftIme("DRAFT_PURPOSE")).resolves.toBe("INTERACTIVE_IME");
+  const f=await draftImeReader();f.reader.state.captures=996; // Two settled prefix decisions and two remaining shared slots.
+  await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).resolves.toBe("INTERACTIVE_IME");
   await expect(f.reader.capture()).resolves.toBe(xml);
-  await expect(f.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  await expect(f.reader.imeAfterText("DRAFT_AMOUNT")).rejects.toThrow(refusal);
   await expect(f.reader.capture()).rejects.toThrow(refusal);
-  expect(f.reader.state.captures).toBe(999);expect(f.requests).toHaveLength(2);imePrivateFree(f);
+  expect(f.reader.state.captures).toBe(997);expect(f.requests).toHaveLength(2);imePrivateFree(f);
 },5000);
 it("F-IME requires ordered requests separated by new verified trees and never reuses a result",async()=>{
-  const first=imeReader();
-  await expect(first.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  const first=await draftImeReader();
+  await expect(first.reader.imeAfterText("DRAFT_AMOUNT")).rejects.toThrow(refusal);
   expect(first.run).not.toHaveBeenCalled();
-  const consecutive=imeReader();
-  await consecutive.reader.draftIme("DRAFT_PURPOSE");
-  await expect(consecutive.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  const consecutive=await draftImeReader();
+  await consecutive.reader.imeAfterText("DRAFT_PURPOSE");
+  await expect(consecutive.reader.imeAfterText("DRAFT_AMOUNT")).rejects.toThrow(refusal);
   expect(consecutive.requests).toHaveLength(1);
-  const f=imeReader({frame:n=>imeFrame(n,"WITHHOLD_BACK")});
-  await expect(f.reader.draftIme("DRAFT_PURPOSE")).resolves.toBe("WITHHOLD_BACK");
+  const f=await draftImeReader({frame:n=>imeFrame(n,"WITHHOLD_BACK")});
+  await expect(f.reader.imeAfterText("DRAFT_PURPOSE")).resolves.toBe("WITHHOLD_BACK");
   await f.reader.capture();
-  await expect(f.reader.draftIme("DRAFT_AMOUNT")).resolves.toBe("WITHHOLD_BACK");
+  await expect(f.reader.imeAfterText("DRAFT_AMOUNT")).resolves.toBe("WITHHOLD_BACK");
   await f.reader.capture();
-  await expect(f.reader.draftIme("DRAFT_AMOUNT")).rejects.toThrow(refusal);
+  await expect(f.reader.imeAfterText("DRAFT_AMOUNT")).rejects.toThrow(refusal);
   expect(f.requests).toHaveLength(4);expect(new Set(f.requests).size).toBe(4);imePrivateFree(f);
 },5000);
 it("F-IME Java source restricts the probe to the unique current app and touchable IME metadata",()=>{
@@ -316,7 +326,7 @@ it("F-IME Java source restricts the probe to the unique current app and touchabl
   expect(branch).toContain("draftIme(automation)");expect(branch).toContain("return;");
   expect(branch).not.toMatch(/getText|getTitle|getChild|nps_payload|node\(/);
   const host=readFileSync("apps/nalanda-cross-platform/tests/native/execute.ts","utf8");
-  expect(host).toContain("a.captureTreeUsing(()=>hintReader!.capture(),field=>hintReader!.draftIme(field))");
+  expect(host).toContain("a.captureTreeUsing(()=>hintReader!.capture(),slot=>hintReader!.imeAfterText(slot))");
 });
 
 // The framework calls remain a hosted Android check. Locally verify the request
@@ -405,3 +415,83 @@ it("ROOT-READY still requires the locked predicate on a settled synthetic tree f
   await expect(locked.locked()).rejects.toMatchObject({message:"ANDROID_LOCKED_CONTENT_LEAK"});
   expect(leak.reader.state.captures).toBe(1);expect(unexpected).not.toHaveBeenCalled();privateFree(leak);
 },5000);
+
+// All fake ports below use the existing fixed metadata protocol. No app or system calls.
+it("ORDERED-IME issues exactly twelve ordered decisions inside the shared accounting",async()=>{
+  const f=imeReader({frame:n=>imeFrame(n,"WITHHOLD_BACK")});
+  const slots=[
+    "B_SHORT","C_UNLOCK","DRAFT_PURPOSE","DRAFT_AMOUNT","D_LOCK","D_RESUME",
+    "E_WRONG","E_COLD","G_CANCEL","RESET_CONFIRMATION","G_NEW","G_COLD",
+  ] as const;
+  for(const slot of slots){
+    const before=f.reader.state.captures,calls=f.run.mock.calls.length;
+    await expect(f.reader.imeAfterText(slot)).resolves.toBe("WITHHOLD_BACK");
+    expect(f.reader.state.captures).toBe(before);
+    expect(f.run.mock.calls.length-calls).toBe(5);
+    await f.reader.capture();
+    expect(f.reader.state.captures).toBe(before+1);
+  }
+  expect(f.events).toEqual(slots.flatMap(()=>["metadata","ps","tree","ps"]));
+  expect(new Set(f.requests).size).toBe(24);expect(f.requests).toHaveLength(24);
+  await expect(f.reader.imeAfterText("B_SHORT")).rejects.toThrow(refusal);
+  expect(f.reader.state.captureFailure).toEqual({stage:"ADMISSION",guard:"ADMISSION"});
+  expect(f.run).toHaveBeenCalledTimes(120);imePrivateFree(f);
+},5000);
+it("ORDERED-IME rejects a skipped repeated or unseparated decision without a helper command",async()=>{
+  const skipped=imeReader();
+  await expect(skipped.reader.imeAfterText("C_UNLOCK")).rejects.toThrow(refusal);
+  expect(skipped.run).not.toHaveBeenCalled();
+  for(const mode of ["REPLAY","SAME_TREE","WRONG_RESET_ORDER"] as const){
+    const f=imeReader();await f.reader.imeAfterText("B_SHORT");
+    if(mode!=="SAME_TREE")await f.reader.capture();
+    const count=f.run.mock.calls.length;
+    await expect(f.reader.imeAfterText(mode==="SAME_TREE"?"C_UNLOCK":mode==="REPLAY"?"B_SHORT":"RESET_CONFIRMATION")).rejects.toThrow(refusal);
+    expect(f.reader.state.captureFailure).toEqual({stage:"ADMISSION",guard:"ADMISSION"});
+    expect(f.run).toHaveBeenCalledTimes(count);imePrivateFree(f);
+  }
+},5000);
+it("ORDERED-IME refuses exhausted shared capacity in both directions and preserves the process cap",async()=>{
+  const f=imeReader();f.reader.state.captures=999;
+  await f.reader.imeAfterText("B_SHORT");
+  await expect(f.reader.capture()).rejects.toThrow(refusal);
+  expect(f.run).toHaveBeenCalledTimes(5);expect(f.reader.state.captures).toBe(999);
+  const g=imeReader();g.reader.state.captures=999;await g.reader.capture();
+  await expect(g.reader.imeAfterText("B_SHORT")).rejects.toThrow(refusal);
+  expect(g.run).toHaveBeenCalledTimes(5);expect(g.reader.state.captures).toBe(1000);
+  const host=readFileSync("apps/nalanda-cross-platform/tests/native/execute.ts","utf8");
+  expect(host).toMatch(/\+\+sequence\s*<=\s*1000\b/);
+},5000);
+it.each(["FOREIGN","AMBIGUOUS","STALE","MALFORMED","PROCESS","AFTER_PROCESS"] as const)(
+  "ORDERED-IME blocks B before Back for %s evidence and never discloses it",async mode=>{
+    const f=imeReader({
+      tree:()=>xml.replace("android.widget.TextView","android.widget.EditText").replace('password="false"','password="true"')
+        .replace(/ (?:text|content-desc|resource-id|hint)="[^"]*"/g,""),
+      frame:n=>{
+        if(mode==="FOREIGN"||mode==="AMBIGUOUS")return refusedFrame(mode==="FOREIGN"?"ROOT_PACKAGE_MISMATCH":"IME_AMBIGUOUS",n).replace("NPS_NATIVE_HINT_TREE_V1",imeWire);
+        if(mode==="STALE")return imeFrame(n===nonce?"1".repeat(32):nonce);
+        if(mode==="MALFORMED")return imeFrame(n)+canary;
+        return imeFrame(n);
+      },
+    });
+    const a=new Android("source-only-adb","emulator-5580",process.cwd());
+    a.captureTreeUsing(()=>f.reader.capture(),async slot=>{
+      expect(slot).toBe("B_SHORT");
+      if(mode==="PROCESS"||mode==="AFTER_PROCESS")f.arm({fault:mode});
+      return f.reader.imeAfterText(slot);
+    });
+    const inputs:string[]=[];
+    a.run=async args=>{inputs.push(args[2]);return "";};
+    const failure=await a.input("SYNTHETIC",true,undefined,"B_SHORT").then(()=>{throw Error("UNEXPECTED_PASS");},e=>a.failure(e));
+    expect(inputs).toEqual(["tap","text"]);
+    expect(failure).toMatchObject({predicate:"PIN_IME_METADATA_ACQUIRE",cause:refusal});
+    expect(f.requests).toHaveLength(2);
+    // The remote helper can settle even when the final host check refuses the decision.
+    expect(f.reader.state.remote).toBe(mode==="AFTER_PROCESS"?"SETTLED":"UNKNOWN");
+    if(mode==="FOREIGN"||mode==="AMBIGUOUS"){
+      expect(f.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard:mode==="FOREIGN"?"ROOT_PACKAGE_MISMATCH":"IME_AMBIGUOUS"});
+    }else{
+      expect(f.reader.state.captureFailure?.guard).toBe(mode==="PROCESS"?"PROCESS_ABSENCE":mode==="AFTER_PROCESS"?"HOST_SETTLEMENT":"FINAL_FRAME");
+    }
+    for(const raw of [canary,apkPath,hintReaderPackage,"SYNTHETIC","<hierarchy",...f.requests])expect(JSON.stringify(failure)).not.toContain(raw);
+    imePrivateFree(f);
+  },5000);

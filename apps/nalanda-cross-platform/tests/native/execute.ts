@@ -255,7 +255,7 @@ export async function main(args: string[]) {
       const helperArtifact=await buildHintReader(metadataTool,metadata,workspace,output,observations.observe);
       hintReader=new AndroidHintReader((args,stage,rejectStderr)=>a.run(args,stage,rejectStderr),()=>!observations.unreconciled(),helperArtifact);
       activeOperation="ANDROID_HINT_READER_INSTALL";await hintReader.install();
-      a.captureTreeUsing(()=>hintReader!.capture(),field=>hintReader!.draftIme(field));
+      a.captureTreeUsing(()=>hintReader!.capture(),slot=>hintReader!.imeAfterText(slot));
       await journey(a, String(randomInt(10_000_000,99_999_999)), record);
       success = true;
     } catch(error) {if(!terminal)terminal=a.failure(error);throw error;

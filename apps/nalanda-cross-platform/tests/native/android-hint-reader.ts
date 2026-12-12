@@ -11,7 +11,15 @@ const sourceRoot = "apps/nalanda-cross-platform/tests/native/android-hint-reader
 const protocol = "NPS_NATIVE_HINT_TREE_V1";
 const imeProtocol = "NPS_NATIVE_DRAFT_IME_V1";
 export type DraftField = "DRAFT_PURPOSE" | "DRAFT_AMOUNT";
-export type DraftImeDecision = "INTERACTIVE_IME" | "WITHHOLD_BACK";
+export type TextImeDecision = "INTERACTIVE_IME" | "WITHHOLD_BACK";
+// Host-only slots. No role, field, value or window identifier is sent to the helper.
+const textImeOrder = [
+  "B_SHORT", "C_UNLOCK", "DRAFT_PURPOSE", "DRAFT_AMOUNT",
+  "D_LOCK", "D_RESUME", "E_WRONG", "E_COLD",
+  "G_CANCEL", "RESET_CONFIRMATION", "G_NEW", "G_COLD",
+] as const;
+export type TextImeSlot = typeof textImeOrder[number];
+export type PinImeSlot = Exclude<TextImeSlot,DraftField|"RESET_CONFIRMATION">;
 const limit = 65536;
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const refusal = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
@@ -46,7 +54,7 @@ function projectRefusalFor(output:string,nonce:string,expected:typeof protocol|t
   return nativeHintGuards.find(value=>value===fields.get("nps_guard"))??null;
 }
 
-function parseDraftIme(output:string,nonce:string,trace:HintCaptureFailure):DraftImeDecision {
+function parseDraftIme(output:string,nonce:string,trace:HintCaptureFailure):TextImeDecision {
   noteHintGuard(trace,"BUNDLE","FINAL_FRAME");
   assert(typeof output==="string" && Buffer.byteLength(output,"utf8")<=1024 && /^[a-f0-9]{32}$/.test(nonce),refusal);
   const fields=new Map<string,string>();
@@ -385,13 +393,13 @@ export class AndroidHintReader {
       throw Error(refusal);
     } finally {this.captureInFlight=false;}
   }
-  // Each F input gets one metadata request. Never count metadata as a tree.
-  async draftIme(field:DraftField):Promise<DraftImeDecision> {
+  // One decision per ordered text command. Metadata consumes shared capacity, never a tree.
+  async imeAfterText(slot:TextImeSlot):Promise<TextImeDecision> {
     const trace:HintCaptureFailure={stage:"ADMISSION",guard:"ADMISSION"};
     try {
       assert(this.state.absent && this.state.installed && this.state.installAttempts===1 && this.state.hashVerified,refusal);
       assert(!this.captureInFlight && !this.cleanupClaimed && this.state.cleanup==="NOT_EXECUTED" && this.state.remote==="SETTLED" && !this.state.captureFailure,refusal);
-      assert(this.imeAttempts<2 && field===(this.imeAttempts===0?"DRAFT_PURPOSE":"DRAFT_AMOUNT"),refusal);
+      assert(this.imeAttempts<textImeOrder.length && slot===textImeOrder[this.imeAttempts],refusal);
       assert(this.state.captures>this.lastImeTree && this.state.captures+this.imeAttempts<1000 && this.hostSettled(),refusal);
     } catch(error) {this.state.captureFailure??=Object.freeze({...trace});throw error;}
     const nonce=randomBytes(16).toString("hex");

@@ -35,18 +35,24 @@ it("recognizes assertion codes even with Node's appended numeric comparison",()=
  expect(androidCause(error)).toBe("ANDROID_INPUT_NOT_UNIQUE");expect(androidCause(Error(secret))).toBe("ASSERTION_OR_OPERATION_UNKNOWN");
 });
 
+// The original raw-transport tests intentionally exercise remove/dump/read.
+const interactiveIme = async () => "INTERACTIVE_IME" as const;
+class LegacyImeFixture extends Android {
+  protected override get boundImeProbe() { return interactiveIme; }
+}
+
 it("localizes C PIN-field uniqueness with fresh scoped counts and no credentials",async()=>{
- const a=new Android("source-only-adb","emulator-5580",root);a.beginScenario();
+ const a=new LegacyImeFixture("source-only-adb","emulator-5580",root);a.beginScenario();
  a.run=async(args:string[])=>args.includes("cat")?`<hierarchy><node package="${appId}" class="android.widget.EditText" password="true" text="${pin}"/><node package="foreign.app" text="${secret}"/></hierarchy>`:"";
  // The single field has no bounds: uniqueness passes, the exact bounds predicate fails.
- let failure:unknown;try{await a.unlock(pin);}catch(e){failure=e;}
+ let failure:unknown;try{await a.unlock(pin,"C_UNLOCK");}catch(e){failure=e;}
  const diagnostic=a.failure(failure);expect(diagnostic).toMatchObject({predicate:"PIN_FIELD_BOUNDS",cause:"ANDROID_CONTROL_BOUNDS_INVALID",kind:"ASSERTION",lastMilestone:"PIN_FIELD_UNIQUE"});expect(diagnostic.state?.passwordFields).toBe(1);expect(diagnostic.stateAgeMs).toBeGreaterThanOrEqual(0);excluded(diagnostic);
- a.run=async()=>"<hierarchy></hierarchy>";try{await a.unlock(pin);}catch(e){expect(a.failure(e)).toMatchObject({predicate:"PIN_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});}
+ a.run=async()=>"<hierarchy></hierarchy>";try{await a.unlock(pin,"C_UNLOCK");}catch(e){expect(a.failure(e)).toMatchObject({predicate:"PIN_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});}
 });
 
 it("keeps terminal child failure distinct when no process observation is available",async()=>{
- const a=new Android("source-only-adb","emulator-5580",root);a.run=async()=>{throw Error("QA_PROCESS_FAILED_OR_CANCELLED");};
- try{await a.unlock(pin);throw Error("unexpected-source-success");}catch(e){expect(a.failure(e)).toMatchObject({predicate:"UI_TREE_REMOVE",context:["PIN_FIELD_ACQUIRE","UI_TREE","UI_TREE_REMOVE"],kind:"CHILD_PROCESS",cause:"CHILD_EXECUTION_FAILED",child:null,state:null,stateAgeMs:null});excluded(a.failure(e));}
+ const a=new LegacyImeFixture("source-only-adb","emulator-5580",root);a.run=async()=>{throw Error("QA_PROCESS_FAILED_OR_CANCELLED");};
+ try{await a.unlock(pin,"C_UNLOCK");throw Error("unexpected-source-success");}catch(e){expect(a.failure(e)).toMatchObject({predicate:"UI_TREE_REMOVE",context:["PIN_FIELD_ACQUIRE","UI_TREE","UI_TREE_REMOVE"],kind:"CHILD_PROCESS",cause:"CHILD_EXECUTION_FAILED",child:null,state:null,stateAgeMs:null});excluded(a.failure(e));}
 });
 
 it("counts recovered UI acquisition separately without declaring a terminal failure",async()=>{
@@ -71,7 +77,7 @@ it("does not hide a recorder failure in acquisition polling or bounded control r
 });
 
 it.each(["RECOVERED_READ","PERSISTENT_READ","RETENTION_FAILED","GROUP_UNRECONCILED","SHORT_UNLOCK_ENABLED"] as const)("preserves B assertions and finite acquisition behavior for %s",async condition=>{
- vi.useFakeTimers();const a=new Android("source-only-adb","emulator-5580",root);let postInput=false,reads=0,bPassed=false;
+ vi.useFakeTimers();const a=new LegacyImeFixture("source-only-adb","emulator-5580",root);let postInput=false,reads=0,bPassed=false;
  const calls:string[][]=[];const initialTime=Date.now();
  const xml=(enabled=false)=>`<hierarchy><node package="${appId}" text="Welcome back"/><node package="${appId}" class="android.widget.EditText" password="true" bounds="[0,0][10,10]" text="${pin}"/><node package="${appId}" text="Unlock app" enabled="${enabled}"/></hierarchy>`;
  a.run=async args=>{
@@ -107,7 +113,7 @@ it.each(["RECOVERED_READ","PERSISTENT_READ","RETENTION_FAILED","GROUP_UNRECONCIL
 });
 
 it.each(["DELAYED_FORM","FORM_ABSENT","PIN_ABSENT","PIN_DUPLICATE","FOREIGN_PIN_ONLY","WRONG_EMPTY_STATE","LOCKED_CONTENT_LEAK","RETENTION_FAILED"] as const)("executes A/B then the cold-start C readiness boundary without relaxing PIN or empty-state assertions: %s",async condition=>{
- vi.useFakeTimers();const a=new Android("source-only-adb","emulator-5580",root);
+ vi.useFakeTimers();const a=new LegacyImeFixture("source-only-adb","emulator-5580",root);
  let launches=0,pinValue="",coldReads=0,workspaceVisible=false,cPassed=false,cReads=0;
  const completed:string[]=[],typed:string[]=[];
  const own=(label:string,attributes="")=>`<node package="${appId}" class="android.widget.TextView" text="${label}" ${attributes}/>`;
@@ -154,8 +160,8 @@ it.each(["DELAYED_FORM","FORM_ABSENT","PIN_ABSENT","PIN_DUPLICATE","FOREIGN_PIN_
 
 it("preserves actual closed child metadata even when its observer rejects retention",async()=>{
  // Node deliberately refuses the ADB-only argv; this is a source transport control, no native target.
- const a=new Android(process.execPath,"emulator-5580",root,()=>{throw Error(secret);});
- let error:unknown;try{await a.unlock(pin);}catch(e){error=e;}
+ const a=new LegacyImeFixture(process.execPath,"emulator-5580",root,()=>{throw Error(secret);});
+ let error:unknown;try{await a.unlock(pin,"C_UNLOCK");}catch(e){error=e;}
  const diagnostic=a.failure(error);expect(diagnostic).toMatchObject({predicate:"UI_TREE_REMOVE",cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION",child:{closed:true}});expect(diagnostic.child?.exit).not.toBe(0);expect(diagnostic.child?.durationMs).toBeGreaterThanOrEqual(0);excluded(diagnostic);
 });
 
@@ -269,7 +275,7 @@ it.each([
  ["WORKSPACE_MISSING","STATE_WORKSPACE_WAIT"], ["WORKSPACE_TAP","CONTROL_WORKSPACE_ACTIVATE"],
  ["RECENT_MISSING","STATE_RECENT_DRAFTS_WAIT"], ["QUEUE_MISSING","STATE_EMPTY_QUEUE_WAIT"], ["BANNER_MISSING","STATE_NO_REMOTE_BANNER_WAIT"],
 ])("localizes C source-only failure %s to %s",async(condition,predicate)=>{
- vi.useFakeTimers();const a=new Android("source-only-adb","emulator-5580",root);a.beginScenario();
+ vi.useFakeTimers();const a=new LegacyImeFixture("source-only-adb","emulator-5580",root);a.beginScenario();
  const xml=()=>`<hierarchy><node package="${appId}" class="android.webkit.WebView" bounds="[0,0][100,100]"/>`+
   (condition==="PIN_UNIQUE"?"":`<node package="${appId}" class="android.widget.EditText" password="true" bounds="[0,0][10,10]" text="${pin}"/>`)+
   (condition==="UNLOCK_MISSING"?"":`<node package="${appId}" text="Unlock app" clickable="true" enabled="${condition==="UNLOCK_DISABLED"?"false":"true"}" bounds="[20,0][30,10]"/>`)+
@@ -283,7 +289,7 @@ it.each([
   if((condition==="PIN_FOCUS"&&tap==="5")||(condition==="PIN_TEXT"&&args[2]==="text")||(condition==="PIN_BACK"&&args.includes("KEYCODE_BACK"))||(condition==="UNLOCK_TAP"&&tap==="25")||(condition==="WORKSPACE_TAP"&&tap==="45"))throw Error("QA_PROCESS_FAILED_OR_CANCELLED");
   return "";
  };
- const result=(async()=>{try{await a.unlock(pin);await a.text("0 items");await a.text("No remote server is configured.");return null;}catch(e){return a.failure(e);}})();
+ const result=(async()=>{try{await a.unlock(pin,"C_UNLOCK");await a.text("0 items");await a.text("No remote server is configured.");return null;}catch(e){return a.failure(e);}})();
  await vi.runAllTimersAsync();const diagnostic=await result;expect(diagnostic?.predicate).toBe(predicate);excluded(diagnostic);
  if(["WORKSPACE_MISSING","RECENT_MISSING","QUEUE_MISSING","BANNER_MISSING"].includes(condition)){expect(diagnostic?.negativePredicateObservations).toBeGreaterThan(0);expect(diagnostic?.successfulTrees).toBeGreaterThan(0);expect(diagnostic?.acquisitionFailures).toBe(0);}
 });
@@ -855,12 +861,13 @@ function navigationFixtureTree(body:string) {
 const navigationFixtureText=(text:string)=>navigationFixtureNode({class:"android.widget.TextView",text});
 const navigationFixtureButton=(text:string,change:Record<string,string>={})=>navigationFixtureNode({class:"android.widget.Button",text,clickable:"true",bounds:"[10,10][90,50]",...change});
 const navigationFixtureField=(id:string,hint:string,change:Record<string,string>={})=>navigationFixtureNode({class:"android.widget.EditText","resource-id":id,hint,bounds:"[100,120][300,180]",...change});
-function navigationFixtureAdapter(get:()=>string) {
+function navigationFixtureAdapter(get:()=>string,ime?:typeof interactiveIme) {
  const a=new Android("source-only-adb","emulator-5580",root),calls:string[][]=[];let captures=0;
- a.captureTreeUsing(async()=>{captures++;return get();});
+ a.captureTreeUsing(async()=>{captures++;return get();},ime);
  a.run=async args=>{calls.push([...args]);return "";};
  return {a,calls,captures:()=>captures,swipes:()=>calls.filter(args=>args[2]==="swipe")};
 }
+const inputFixtureAdapter=(get:()=>string)=>navigationFixtureAdapter(get,interactiveIme);
 const navigationDirection=(args:string[])=>Number(args[4])>Number(args[6])?"forward":"reverse";
 
 it("NAVIGATION: observes a fresh exact target after one bounded native swipe",async()=>{
@@ -956,7 +963,7 @@ it("NAVIGATION: heading and zero counter use one discovery rather than nested wa
 });
 it("NAVIGATION: known valid field uses its strict identity before unrelated unknown fields",async()=>{
  const body=navigationFixtureField("draft-purpose","Student, vendor or purpose")+navigationFixtureField("","",{text:"HARNESS_ONLY_UNKNOWN_VALUE"});
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));await f.a.input("Synthetic purpose",false,"Student, vendor or purpose");
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(body));await f.a.input("Synthetic purpose",false,"Student, vendor or purpose");
  expect(f.swipes()).toEqual([]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([["shell","input","text","Synthetic%spurpose"]]);
 });
 it.each([
@@ -964,7 +971,7 @@ it.each([
  ["legacy placeholder only",navigationFixtureField("","0.00")],
  ["cross-kind conflict",navigationFixtureField("draft-amount","Student, vendor or purpose")],
 ] as const)("NAVIGATION: absent field plus %s is a barrier, not permission to move",async(_name,body)=>{
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("1.00",false,"Amount (₹)").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("1.00",false,"Amount (₹)").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure.cause).toBe("ANDROID_INPUT_NOT_UNIQUE");expect(f.calls).toEqual([]);excluded(failure);
 });
 it.each([
@@ -972,19 +979,19 @@ it.each([
  ["disabled",navigationFixtureField("draft-purpose","Student, vendor or purpose",{enabled:"false"}),"ANDROID_CONTROL_DISABLED"],
  ["invalid bounds",navigationFixtureField("draft-purpose","Student, vendor or purpose",{bounds:"[0,0][0,0]"}),"ANDROID_CONTROL_NOT_VISIBLE"],
 ] as const)("NAVIGATION: requested %s field is terminal without searching away its evidence",async(_name,body,cause)=>{
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(body));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure.cause).toBe(cause);expect(f.calls).toEqual([]);excluded(failure);
 });
 it("NAVIGATION: PIN absence retains the original one-capture uniqueness failure",async()=>{
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input(pin,true).then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input(pin,true,undefined,"C_UNLOCK").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure.predicate).toBe("PIN_FIELD_UNIQUE");expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
 });
 it("NAVIGATION: named-field search is bidirectional with a single three-swipe cap",async()=>{
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(""));const failure=await f.a.input("Synthetic purpose",false,"Student, vendor or purpose").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure.cause).toBe("ANDROID_INPUT_NOT_UNIQUE");expect(f.captures()).toBe(4);expect(f.swipes().map(navigationDirection)).toEqual(["reverse","forward","forward"]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([]);excluded(failure);
 });
 it("NAVIGATION: reset confirmation is revealed by native movement then exact identity",async()=>{
- let shown=false;const f=navigationFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS"):""));
+ let shown=false;const f=inputFixtureAdapter(()=>navigationFixtureTree(shown?navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS"):""));
  f.a.run=async args=>{f.calls.push([...args]);if(args[2]==="swipe")shown=true;return "";};
  await f.a.input("ERASE LOCAL DRAFTS");expect(f.swipes().map(navigationDirection)).toEqual(["forward"]);expect(f.calls.filter(args=>args[2]==="text")).toEqual([["shell","input","text","ERASE%sLOCAL%sDRAFTS"]]);
 });
@@ -1002,7 +1009,7 @@ it("NAVIGATION: post-C queue/banner movement does not strand exact F purpose and
   if(state==="refusal")return navigationFixtureText(notice);
   throw Error("HARNESS_UNKNOWN_NAVIGATION_STATE");
  };
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(nav+body()));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(nav+body()));
  f.a.run=async args=>{
   calls.push([...args]);
   if(args[2]==="swipe") {
@@ -1080,7 +1087,7 @@ it("NAVIGATION: canonical absent Unlock never reveals even when PIN is offscreen
  expect(failure.predicate).toBe("CONTROL_UNLOCK_RESOLVE");expect(failure.cause).toBe("ANDROID_CONTROL_NOT_UNIQUE");expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
 });
 it.each(["control","field","text","positive-text"])("NAVIGATION: fresh known locked scope bars %s reveal or unlocked-state credit",async target=>{
- const f=navigationFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Welcome back")+(target==="positive-text"?navigationFixtureText("Recent drafts"):"")));
+ const f=inputFixtureAdapter(()=>navigationFixtureTree(navigationFixtureText("Welcome back")+(target==="positive-text"?navigationFixtureText("Recent drafts"):"")));
  const action=target==="control"?f.a.tap("Security"):target==="field"?f.a.input("Synthetic purpose",false,"Student, vendor or purpose"):f.a.text("Recent drafts");
  const failure=await action.then(()=>{throw Error("HARNESS_LOCKED_SCOPE_ACCEPTED");},error=>f.a.failure(error));
  expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);expect(failure.acquisitionFailures).toBe(0);excluded(failure);
@@ -1115,7 +1122,7 @@ function coldRestartJourneyFixture(scenario:"E-cold-restart-wrong-pin"|"G-reset-
   if(state==="confirm")return navigationFixtureTree(nav+navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS")+navigationFixtureButton("Cancel",{bounds:"[20,300][180,340]"})+navigationFixtureButton("Erase this app's local data",{bounds:"[200,300][380,340]"}));
   if(state==="security")return navigationFixtureTree(nav+navigationFixtureButton("Reset app data",{bounds:"[20,200][180,240]"}));
   return navigationFixtureTree(nav+queue);
- });
+ },async slot=>{events.push("ime:"+slot);return "INTERACTIVE_IME" as const;});
  a.run=async args=>{
   calls.push([...args]);
   if(args[1]==="am"&&args[2]==="force-stop"){state="stopped";typed="";}
@@ -1142,7 +1149,9 @@ it.each(["E-cold-restart-wrong-pin","G-reset-cancel-confirm"] as const)("COLD_RE
  const f=coldRestartJourneyFixture(scenario);
  await journey(f.a,pin,async(id,action)=>{if(id===scenario){f.a.beginScenario();await action();}});
  expect(f.events).toContain("capture:loading");expect(f.pinFocusCaptures.at(-1)).toBe(3);expect(f.calls.filter(args=>args[2]==="swipe")).toEqual([]);
- if(scenario.startsWith("E")){expect(f.launches()).toBe(2);expect(f.typedValues).toEqual(["31415926",pin]);}
+ expect(f.events.filter(event=>event.startsWith("ime:"))).toEqual(scenario.startsWith("E")
+    ?["ime:E_WRONG","ime:E_COLD"]:["ime:G_CANCEL","ime:RESET_CONFIRMATION","ime:G_NEW","ime:G_COLD"]);
+  if(scenario.startsWith("E")){expect(f.launches()).toBe(2);expect(f.typedValues).toEqual(["31415926",pin]);}
  else {expect(f.launches()).toBe(1);expect(f.typedValues).toEqual([pin,"ERASE%sLOCAL%sDRAFTS","31415926","31415926"]);}
 });
 it("COLD_RESTART: observed loading shape has no heading or field and requires a fresh ready tree without actions",async()=>{
@@ -1185,8 +1194,8 @@ it.each(["QA_PROCESS_RETENTION_FAILED","QA_PROCESS_GROUP_UNRECONCILED","QA_PROCE
  expect(failure).toMatchObject(code==="QA_PROCESS_RETENTION_FAILED"?{cause:"PRIVATE_RETENTION_FAILED",kind:"RETENTION"}:code==="QA_PROCESS_GROUP_UNRECONCILED"?{cause:"CHILD_GROUP_UNRECONCILED",kind:"CHILD_PROCESS"}:{cause:"CHILD_EXECUTION_FAILED",kind:"CHILD_PROCESS"});expect(captures).toBe(1);expect(calls).toEqual([]);excluded(failure);
 });
 it.each(["missing","duplicate"])("COLD_RESTART: ready discovery lends no cached PIN authority to a later %s action capture",async mode=>{
- let reads=0;const f=navigationFixtureAdapter(()=>++reads===1?coldRestartReady():coldRestartReady(mode==="missing"?"":coldRestartPin()+coldRestartPin()));
- await f.a.lockedForm();const failure=await f.a.input(pin,true).then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
+ let reads=0;const f=inputFixtureAdapter(()=>++reads===1?coldRestartReady():coldRestartReady(mode==="missing"?"":coldRestartPin()+coldRestartPin()));
+ await f.a.lockedForm();const failure=await f.a.input(pin,true,undefined,"C_UNLOCK").then(()=>{throw Error("HARNESS_UNEXPECTED_PASS");},error=>f.a.failure(error));
  expect(failure).toMatchObject({predicate:"PIN_FIELD_UNIQUE",cause:"ANDROID_INPUT_NOT_UNIQUE"});expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
 });
 
@@ -1461,4 +1470,101 @@ it("Apple light handoff leaves no intervening work before the owned no-remote jo
  expect(lines[light]).toBe('await verifyAppleAppearance(command,serial,"light",setup);');
  expect(journey).toBe(light+1);
  expect(lines[journey]).toContain('"-only-testing:NativeJourney/NativeJourney/testNoRemoteJourney"');
+});
+
+// The fake transport keeps only action kinds and host roles. No typed content is observed.
+function textImeFixture(reset:boolean,port?:DraftGatePort){
+  const a=new Android("source-only-adb","emulator-5580",root),events:string[]=[];
+  a.captureTreeUsing(async()=>{
+    events.push("acquire");
+    return navigationFixtureTree(reset?navigationFixtureField("reset-confirmation","Type ERASE LOCAL DRAFTS"):coldRestartPin());
+  },port);
+  a.run=async args=>{events.push(args[2]==="keyevent"?args[3]:args[2]);return "";};
+  const enter=()=>reset?a.input("SYNTHETIC"):a.input("SYNTHETIC",true,undefined,"B_SHORT");
+  const fail=()=>enter().then(()=>{throw Error("UNEXPECTED_INPUT_SUCCESS");},error=>a.failure(error));
+  return {events,enter,fail};
+}
+it.each([
+  ["B_SHORT","INTERACTIVE_IME"],["B_SHORT","WITHHOLD_BACK"],
+  ["RESET_CONFIRMATION","INTERACTIVE_IME"],["RESET_CONFIRMATION","WITHHOLD_BACK"],
+] as const)("ORDERED-IME limits %s to one post-text decision for %s",async(slot,result)=>{
+  const f=textImeFixture(slot==="RESET_CONFIRMATION",async observed=>{
+    f.events.push(observed);return result;
+  });
+  await f.enter();
+  expect(f.events).toEqual(["acquire","tap","text",slot,...(result==="INTERACTIVE_IME"?["KEYCODE_BACK"]:[])]);
+});
+it.each(["ABSENT","NONCALLABLE"] as const)("ORDERED-IME denies a %s port before any PIN or reset action",async mode=>{
+  for(const reset of [false,true]){
+    const f=textImeFixture(reset,mode==="ABSENT"?undefined:true as unknown as DraftGatePort);
+    const failure=await f.fail();
+    expect(failure).toMatchObject({predicate:reset?"RESET_CONFIRMATION_IME_PORT_ACQUIRE":"PIN_IME_PORT_ACQUIRE",cause:"ANDROID_NATIVE_HINT_CAPTURE_REFUSED"});
+    expect(f.events).toEqual([]);excluded(failure);
+  }
+});
+it("ORDERED-IME rejects invalid PIN roles and a PIN role on a reset before acquiring a field",async()=>{
+  const a=new Android("source-only-adb","emulator-5580",root);
+  let touched=false;
+  a.captureTreeUsing(async()=>{touched=true;return "";},async()=>{touched=true;return "INTERACTIVE_IME" as const;});
+  a.run=async()=>{touched=true;return "";};
+  for(const enter of [
+    ()=>a.input("SYNTHETIC",true),
+    ()=>a.input("SYNTHETIC",true,undefined,"DRAFT_AMOUNT" as never),
+    ()=>a.input("SYNTHETIC",false,undefined,"B_SHORT"),
+  ]){
+    const failure=await enter().then(()=>{throw Error("UNEXPECTED_ROLE_SUCCESS");},e=>a.failure(e));
+    expect(failure.predicate).toMatch(/^(PIN|RESET_CONFIRMATION)_IME_PORT_ACQUIRE$/);
+    expect(touched).toBe(false);excluded(failure);
+  }
+});
+it.each(["UNKNOWN","EXPIRED","UNSETTLED"] as const)("ORDERED-IME consumes no Back for a %s PIN decision",async mode=>{
+  let time=1;
+  const now=vi.spyOn(performance,"now").mockImplementation(()=>time);
+  try{
+    const f=textImeFixture(false,async slot=>{
+      f.events.push(slot);
+      if(mode==="UNKNOWN")return secret as unknown as "INTERACTIVE_IME";
+      if(mode==="UNSETTLED")throw Error("QA_PROCESS_GROUP_UNRECONCILED");
+      time+=30_000;return "INTERACTIVE_IME" as const;
+    });
+    const failure=await f.fail();
+    expect(failure).toMatchObject({
+      predicate:mode==="EXPIRED"?"PIN_IME_DISMISS":"PIN_IME_METADATA_ACQUIRE",
+      cause:mode==="UNSETTLED"?"CHILD_GROUP_UNRECONCILED":"ANDROID_NATIVE_HINT_CAPTURE_REFUSED",
+    });
+    expect((await f.fail()).predicate).toBe("PIN_IME_PORT_ACQUIRE");
+    expect(f.events).toEqual(["acquire","tap","text","B_SHORT"]);excluded(failure);
+  }finally{now.mockRestore();}
+});
+it.each(["DISABLED","ENABLED"] as const)("ORDERED-IME B still evaluates a fresh %s Unlock after withholding Back",async mode=>{
+  const a=new Android("source-only-adb","emulator-5580",root),events:string[]=[];
+  let typed=false;
+  a.captureTreeUsing(async()=>{
+    events.push(typed?"fresh":"initial");
+    return navigationFixtureTree(navigationFixtureText("Welcome back")+coldRestartPin()+
+      navigationFixtureButton("Unlock app",{enabled:typed&&mode==="ENABLED"?"true":"false"}));
+  },async slot=>{events.push(slot);return "WITHHOLD_BACK" as const;});
+  a.run=async args=>{events.push(args[2]);if(args[2]==="text")typed=true;return "";};
+  const result=await journey(a,pin,async(id,action)=>{if(id==="B-invalid-pin"){a.beginScenario();await action();}})
+    .then(()=>null,error=>a.failure(error));
+  const common=["initial","initial","tap","text","B_SHORT","fresh"];
+  if(mode==="ENABLED"){
+    expect(result).toMatchObject({predicate:"B_SHORT_UNLOCK_DISABLED",kind:"ASSERTION"});
+    expect(events).toEqual(common);excluded(result);
+  }else{
+    expect(result).toBeNull();expect(events).toEqual([...common,"force-stop","start"]);
+  }
+});
+it("ORDERED-IME routes C lock and resume through distinct fresh PIN entries",async()=>{
+  const a=new Android("source-only-adb","emulator-5580",root),roles:string[]=[],actions:string[]=[];
+  a.captureTreeUsing(async()=>coldRestartReady(),async slot=>{roles.push(slot);return "WITHHOLD_BACK" as const;});
+  // Isolate routing. Only navigation and non-input state assertions use fake ports here.
+  a.tap=async()=>{};
+  a.text=async()=>[];
+  a.run=async args=>{actions.push(args[2]==="keyevent"?args[3]:args[2]);return "";};
+  await journey(a,pin,async(id,action)=>{
+    if(id==="C-local-vault-empty"||id==="D-explicit-lock-and-os-background")await action();
+  });
+  expect(roles).toEqual(["C_UNLOCK","D_LOCK","D_RESUME"]);
+  expect(actions).toEqual(["tap","text","tap","text","KEYCODE_HOME","start","tap","text"]);
 });
