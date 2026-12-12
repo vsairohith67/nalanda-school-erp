@@ -152,6 +152,38 @@ it("writes the initial startup marker before any cmdlet serialization or module 
   expect(script.slice(0, script.indexOf("Import-Module"))).not.toContain("ConvertTo-Json");
 });
 
+it("loads the Desktop JSON cmdlets before declaring custody modules ready", () => {
+  const script = custodyStartupScript("C:\\HARNESS_ONLY");
+  const lines = script.split("\n").map(line => line.trim());
+  const imports = lines.filter(line => line.startsWith("Import-Module "));
+  expect(imports).toEqual(["Utility", "Security"].map(name =>
+    "Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell." + name +
+    "','Microsoft.PowerShell." + name + ".psd1')) -ErrorAction Stop"));
+  const started = lines.indexOf("Write-A4Stage 'module-start.json' 'MODULE_INITIALIZATION_STARTED'");
+  const ready = lines.indexOf("Write-A4Stage 'module-ready.json' 'MODULE_INITIALIZATION_FINISHED'");
+  expect(started).toBeGreaterThanOrEqual(0);
+  for (const command of imports) {
+    expect(lines.indexOf(command)).toBeGreaterThan(started);
+    expect(lines.indexOf(command)).toBeLessThan(ready);
+  }
+  const json = lines.filter(line => line.includes("ConvertTo-Json"));
+  expect(json).toEqual([
+    "$metadataJson=$metadata|Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress",
+    "Write-A4Literal 'initialization-failure.json' ($failure|Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress)",
+  ]);
+  expect(lines.indexOf(json[0])).toBeGreaterThan(ready);
+});
+
+it("refuses a missing Desktop Utility module without retrying its serializer", () => {
+  const script = custodyStartupScript("C:\\HARNESS_ONLY");
+  const failure = script.slice(script.indexOf("Microsoft.PowerShell.Utility.psd1"), script.indexOf("Microsoft.PowerShell.Security.psd1"));
+  expect(failure).toContain("} catch {");
+  expect(failure).toContain("Write-A4Literal 'initialization-failure.json' '{\"stage\":\"NATIVE_UTILITY_INITIALIZATION\"}'");
+  expect(failure).toContain("[Console]::Error.WriteLine('CUSTODY_FIXTURE_INITIALIZATION_FAILED')\n exit 1\n}");
+  expect(failure).not.toContain("ConvertTo-Json");
+  expect(failure).not.toContain("Get-ExecutionPolicy");
+});
+
 it("retains an observed null nested exit separately from actual parent process status", () => {
   const r = owned();
   try {
@@ -234,5 +266,40 @@ it.each(["missing-owner", "foreign-owner"])("refuses a %s QA reservation before 
     const qa = path.join(root, "qa-reliability"); prepareQaReliability(qa, owner);
     if (mode === "missing-owner") rmSync(path.join(qa, "ownership.json")); else writeFileSync(path.join(qa, "ownership.json"), JSON.stringify({ ...owner, contract: "NALANDA_QA_RELIABILITY_V1", run: "2" }) + "\n");
     const destination = path.join(r.root, "public"); expect(() => finalize(root, destination, owner)).toThrow(); expect(existsSync(destination)).toBe(false);
+  } finally { r.cleanup(); }
+});
+
+it("keeps custody metadata checkpoints ordered around the actual reads and durable write", () => {
+  const script = custodyStartupScript("C:\\HARNESS_ONLY");
+  let previous = -1;
+  for (const part of ["MODULE_INITIALIZATION_FINISHED", "$nativeProcess.MainModule.FileName",
+    "PROCESS_LOOKUP_FINISHED", "Get-ExecutionPolicy", "POLICY_READ_FINISHED", "$metadataJson=",
+    "METADATA_ENCODING_FINISHED", "Write-A4Literal 'helper-process.json' $metadataJson", "PROCESS_METADATA_FINISHED"]) {
+    const next = script.indexOf(part);
+    expect(next).toBeGreaterThan(previous);
+    previous = next;
+  }
+});
+
+it("projects custody metadata checkpoints without disclosing injected data or filling missing stages", () => {
+  const r = owned();
+  try {
+    const root = prepared(r.root), { directory, trace } = caseTrace(root, "harness-timeout");
+    atomicPrivateJson(path.join(directory, "metadata-lookup.json"), { stage: "PROCESS_LOOKUP_FINISHED", elapsedMs: 20 });
+    atomicPrivateJson(path.join(directory, "metadata-policy.json"), { stage: "POLICY_READ_FINISHED", elapsedMs: 21, policy: "SYNTHETIC_PRIVATE_VALUE" });
+    writeFileSync(path.join(directory, "metadata-encoded.json.partial"), "{");
+    trace.finish("FAIL");
+    const dest = path.join(r.root, "public");
+    finalizeQaReliability(root, dest, owner);
+    const raw = readFileSync(path.join(dest, "qa-reliability.json"), "utf8");
+    expect(raw).not.toContain("SYNTHETIC_PRIVATE_VALUE");
+    const actual = JSON.parse(raw).cases.find((c: any) => c.caseId === "harness-timeout");
+    expect(actual.declaredResult).toBe("FAIL");
+    expect(actual.childStages.slice(3, 7)).toEqual([
+      { stage: "PROCESS_LOOKUP_FINISHED", state: "VALID", elapsedMs: 20, exit: null },
+      { stage: "POLICY_READ_FINISHED", state: "MALFORMED", elapsedMs: null, exit: null },
+      { stage: "METADATA_ENCODING_FINISHED", state: "PARTIAL", elapsedMs: null, exit: null },
+      { stage: "PROCESS_METADATA_FINISHED", state: "MISSING", elapsedMs: null, exit: null },
+    ]);
   } finally { r.cleanup(); }
 });

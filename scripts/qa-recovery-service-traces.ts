@@ -67,8 +67,9 @@ function boundedPrivate(file: string, limit: number) {
   return readFileSync(file, "utf8");
 }
 function checkPrivateBound(file: string, limit: number) { const st = lstatSync(file); check(null, st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && st.size <= limit); }
-const custodyPrivateNames = ["controlled.ps1", "parent-launch.json", "parent-result.json", "stdout.bin", "stderr.bin", "helper-execution.json", "helper-process.json", "initialization-failure.json", "wrapper-start.json", "module-start.json", "module-ready.json", "metadata-written.json", "helper-entry.json", "helper-exit.json", "child-control.cjs"];
-function allowedPrivateName(name: string) {
+const custodyPrivateNames = ["controlled.ps1", "parent-launch.json", "parent-result.json", "stdout.bin", "stderr.bin", "helper-execution.json", "helper-process.json", "initialization-failure.json", "wrapper-start.json", "module-start.json", "module-ready.json", "metadata-lookup.json", "metadata-policy.json", "metadata-encoded.json", "metadata-written.json", "helper-entry.json", "helper-exit.json", "child-control.cjs"];
+function allowedPrivateName(name: string, family: QaFamily) {
+  if (family !== "custody" && /^metadata-(?:lookup|policy|encoded)\.json(?:\.partial)?$/.test(name)) return false;
   if (name === "phases.jsonl") return true;
   if (custodyPrivateNames.includes(name) || custodyPrivateNames.some(n => n.endsWith(".json") && name === n + ".partial")) return true;
   return qaPhases.some(phase => new RegExp(`^process-${phase}-[012]-[0-9]{1,2}\\.(stdout\\.bin|stderr\\.bin|json|json\\.partial)$`).test(name));
@@ -85,7 +86,7 @@ export function inspectQaRoot(root: string, expected: QaOwner) {
     }
     check(null, !!selected); const directory = path.join(root, name); checkedDirectory(directory);
     const names = readdirSync(directory); check(null, names.length <= 128);
-    for (const file of names) { check(null, allowedPrivateName(file)); checkPrivateBound(path.join(directory, file), file === "phases.jsonl" || /^process-compose-config-.*\.stdout\.bin$/.test(file) ? 1_048_576 : 131_072); }
+    for (const file of names) { check(null, allowedPrivateName(file, selected!.family)); checkPrivateBound(path.join(directory, file), file === "phases.jsonl" || /^process-compose-config-.*\.stdout\.bin$/.test(file) ? 1_048_576 : 131_072); }
     const journal = readQaJournal(path.join(directory, "phases.jsonl"));
     const childStages = selected!.family === "custody" ? readCustodyStages(directory) : [];
     // An existing case with a lost journal may still contain real child effects.

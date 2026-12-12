@@ -19,3 +19,84 @@ it("wipe detaches the old vault before background and a subsequent App unlock us
  (document as any).visibilityState="visible";await locked.props.onUnlock("27182818");expect(render().props.className).toBe("app-frame");
  vi.unstubAllGlobals();
 });
+
+function selectAppSection(label: "Security" | "Workspace") {
+  const button = find(render(), node => node.type === "button" && node.props.children?.some?.((item: unknown) => item === label));
+  button.props.onClick();
+}
+
+function draftFields() {
+  return find(render(), node => typeof node.props?.setForm === "function").props;
+}
+
+function resetSection() {
+  return find(render(), node => typeof node.props?.wipe === "function");
+}
+
+async function editBeforeReset(wipe: () => Promise<void>) {
+  const session = {
+    initialize: async () => {}, getSecureJson: async () => null,
+    deviceId: async () => "unit-device", lock: async () => {}, wipe
+  };
+  h.sessions = [session, { ...session, wipe: vi.fn() }];
+  await render().props.onUnlock("1".repeat(8));
+  const fields = draftFields();
+  const initial = { ...fields.form };
+  // Double only the child field selections. No reference records enter storage.
+  fields.setForm({ ...initial, type: "EXPENSE_DRAFT", primaryRef: "unit-vendor",
+    secondaryRef: "unit-category", tertiaryRef: "unit-department", academicYear: "2025-26" });
+  const input = (id: string) => find(render(), node => node.props?.id === id).props;
+  input("draft-purpose").onChange({ target: { value: "Unit purpose" } });
+  input("draft-amount").onChange({ target: { value: "12.34" } });
+  const edited = { ...draftFields().form };
+  expect(edited).toMatchObject({ summary: "Unit purpose", amount: "12.34", primaryRef: "unit-vendor",
+    secondaryRef: "unit-category", tertiaryRef: "unit-department", type: "EXPENSE_DRAFT", academicYear: "2025-26" });
+  selectAppSection("Security");
+  return { initial, edited, input };
+}
+
+it("Native draft reset clears unsaved fields before a waiting replacement unlock", async () => {
+  try {
+    const wipe = vi.fn(async () => {});
+    const { initial, input } = await editBeforeReset(wipe);
+    const pending = resetSection().props.wipe("ERASE LOCAL DRAFTS");
+    const unlocking = render().props.onUnlock("2".repeat(8));
+    expect(h.sessions).toHaveLength(1);
+    await Promise.all([pending, unlocking]);
+    expect(wipe).toHaveBeenCalledOnce();
+    expect(h.sessions).toHaveLength(0);
+    selectAppSection("Workspace");
+    expect(draftFields().form).toEqual(initial);
+    expect(input("draft-purpose").value).toBe("");
+    expect(input("draft-amount").value).toBe("");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("Native draft reset cancellation preserves edits without erasing the vault", async () => {
+  try {
+    const wipe = vi.fn(async () => {});
+    const { edited } = await editBeforeReset(wipe);
+    const click = (label: string) => {
+      const section = resetSection();
+      find(section.type(section.props), node => node.type === "button" && node.props.children === label).props.onClick();
+    };
+    click("Reset app data");
+    click("Cancel");
+    expect(wipe).not.toHaveBeenCalled();
+    selectAppSection("Workspace");
+    expect(draftFields().form).toEqual(edited);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("Native draft reset keeps a rejected wipe locked and blocks a replacement session", async () => {
+  try {
+    const failure = new Error("UNIT_WIPE_REFUSED");
+    const wipe = vi.fn(async () => { throw failure; });
+    await editBeforeReset(wipe);
+    await resetSection().props.wipe("ERASE LOCAL DRAFTS");
+    expect(wipe).toHaveBeenCalledOnce();
+    await expect(render().props.onUnlock("2".repeat(8))).rejects.toBe(failure);
+    expect(h.sessions).toHaveLength(1);
+    expect(find(render(), node => node.props?.id === "draft-purpose")).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); }
+});

@@ -307,11 +307,11 @@ export async function main(args: string[]) {
       await run("ios-boot",tool,["simctl","boot",serial]);await run("ios-boot-readiness",tool,["simctl","bootstatus",serial,"-b"],120_000);
       const command:AppleCommand=(stage,args,timeout)=>run(stage,tool,args,timeout);
       setup.bootState=appleQueriedOwnedState(JSON.parse(await command("ios-target-readback",appleDeviceQuery(serial))),serial,runtime.identifier,ownedName);assert(setup.bootState==="Booted","IOS_OWNED_BOOT_STATE_REFUSED");
-      await verifyAppleAppearance(command,serial,"light",setup);
       const derived=path.join(output,"derived"),project=path.join(workspace,"apps/nalanda-cross-platform/tests/native/NativeJourney.xcodeproj");
       await xcode("ios-build-ui-runner",["build-for-testing","-project",project,"-scheme","NativeJourney","-destination",`platform=iOS Simulator,id=${serial}`,"-derivedDataPath",derived,"CODE_SIGNING_ALLOWED=NO",`NALANDA_SIM_APP=${packagePath}`]);
       activeOperation="IOS_COPIED_PACKAGE_DIGEST";const copied=path.join(derived,"Build/Products/Debug-iphonesimulator/Nalanda School.app");copiedHash=packageDigest(copied);assert(copiedHash===packageHash,"IOS_TEST_TARGET_PACKAGE_SUBSTITUTED");
       const testArgs=["test-without-building","-project",project,"-scheme","NativeJourney","-destination",`platform=iOS Simulator,id=${serial}`,"-derivedDataPath",derived,"-parallel-testing-enabled","NO","-maximum-concurrent-test-simulator-destinations","1","CODE_SIGNING_ALLOWED=NO"];
+      await verifyAppleAppearance(command,serial,"light",setup);
       await xcode("ios-real-ui-journey",[...testArgs,"-resultBundlePath",path.join(output,"journey.xcresult"),"-only-testing:NativeJourney/NativeJourney/testNoRemoteJourney"]);
       activeOperation="IOS_REQUIRED_SCENARIO_MARKERS";assert(observations.journey("ios-real-ui-journey")?.status==="OBSERVED" && observations.journey("ios-real-ui-journey")?.scenarios.length===scenarios.length,"IOS_REQUIRED_SCENARIO_EVIDENCE_MISSING");
       setup.bootState=appleQueriedOwnedState(JSON.parse(await command("ios-target-readback",appleDeviceQuery(serial))),serial,runtime.identifier,ownedName);assert(setup.bootState==="Booted","IOS_OWNED_BOOT_STATE_REFUSED");

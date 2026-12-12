@@ -18,6 +18,10 @@ const seedDrafts: LocalDraft[] = [
   previewDraft("preview-3", "MISC_INCOME", "Hall booking receipt", 75000, "CONFLICT", "2026-08-25T08:45:00.000Z")
 ];
 
+function freshDraftForm(): DraftForm {
+  return { type: "FEE_PAYMENT", summary: "", amount: "", primaryRef: "", secondaryRef: "", tertiaryRef: "", academicYear: "2026-27" };
+}
+
 export function App() {
   const [locked, setLocked] = useState(isNativeRuntime());
   const [vault, setVault] = useState<VaultSession | null>(null);
@@ -34,7 +38,7 @@ export function App() {
   const [drafts, setDrafts] = useState(seedDrafts);
   const [profile, setProfile] = useState<AppProfile>({ name: "LOADING", origin: null, remoteConfigured: false, minimumServerVersion: "0.1.0", appVersion: APP_VERSION });
   const [compatibility, setCompatibility] = useState<"UNKNOWN" | "READY" | "UPDATE_REQUIRED" | "SERVER_INCOMPATIBLE" | "MAINTENANCE" | "FEATURE_DISABLED">("UNKNOWN");
-  const [form, setForm] = useState({ type: "FEE_PAYMENT", summary: "", amount: "", primaryRef: "", secondaryRef: "", tertiaryRef: "", academicYear: "2026-27" });
+  const [form, setForm] = useState(freshDraftForm);
   const [notice, setNotice] = useState("");
   const adapter = useMemo(() => vault ? new NativeOfflineStorageAdapter(vault) : null, [vault]);
   const pending = useMemo(() => drafts.filter((draft) => !["SYNCED", "REJECTED"].includes(draft.state)).length, [drafts]);
@@ -241,6 +245,7 @@ export function App() {
       await Promise.all([refreshController.current.drain(), invalidateNativeCredentialWork(vault)]);
       if (tokens) await nativeSessionRequest(vault, tokens, "LOGOUT").catch(() => undefined);
       await vault.wipe(); await resetLocalCache(confirmation);
+      setForm(freshDraftForm());
     })();
     lockPending.current = pending; await pending; lockPending.current = null;
   }

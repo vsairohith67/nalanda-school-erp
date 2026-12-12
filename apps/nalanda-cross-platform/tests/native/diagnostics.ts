@@ -336,7 +336,7 @@ export function appleScenarioMarkers(stdout: Buffer, stderr: Buffer, processPass
 // process verdict or a cause replacement, and never expose raw messages/paths.
 export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:PublicSource,processPassed:boolean) {
   type Diagnostic={category:string;context:"A-clean-launch"|"UNKNOWN";state:"LOCKED"|"NO_REMOTE_PROFILE"|"VERSION"|"UNKNOWN";sourceBound:boolean};
-  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
+  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
   if(processPassed)return empty("NOT_APPLICABLE_PROCESS_PASSED");
   if(stdout.length+stderr.length>64*1024*1024)return empty("UNAVAILABLE_OUTPUT_LIMIT");
   if(source.relativePath!==swiftSource || !Number.isSafeInteger(source.lineCount) || source.lineCount<1 || source.lineCount>10000 || !/^(?:\/|[A-Za-z]:[\\/])/.test(source.absolutePath) || /[\r\n]/.test(source.absolutePath))return empty("UNKNOWN_SOURCE_BINDING");
@@ -344,9 +344,31 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   const protocolGood=protocol.status==="OBSERVED";
   const expectedStates={LOCKED:"Welcome back",NO_REMOTE_PROFILE:"NO REMOTE SERVER CONFIGURED",VERSION:"App 0.1.0"} as const;
   const domains={XCTestErrorDomain:"FRAMEWORK_XCTEST_ERROR",IDELaunchErrorDomain:"FRAMEWORK_IDE_LAUNCH_ERROR",FBSOpenApplicationServiceErrorDomain:"FRAMEWORK_OPEN_APPLICATION_ERROR",RBSRequestErrorDomain:"FRAMEWORK_RUNNINGBOARD_ERROR"} as const;
+  const scenarioObservation=protocolGood?protocol.scenarios.find(row=>row.assertion==="NOT_COMPLETED")?.scenario??"UNKNOWN":"UNKNOWN";
+  const frameworkLine=(raw:string)=>raw.replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}(?:[+-][0-9]{4})? xcodebuild\[[0-9]+:[0-9]+\] /,"");
+  const failedCase=/^Test Case '-\[NativeJourney\.NativeJourney testNoRemoteJourney\]' failed \([0-9]+(?:\.[0-9]+)? seconds\)\.$/;
+  // Entry markers give a lower bound only. Require a single ordered prefix
+  // between A BEGIN and the same stream's XCTest failure, never a verdict.
+  const steps=["LAUNCH","WELCOME","ABSENCE","PROFILE","VERSION"] as const;
+  let count=0,invalid=false,closed=false;
   const parse=(stream:Buffer)=>{
+    const lines=stream.toString("utf8").split(/\r?\n/);
+    if(scenarioObservation==="A-clean-launch"){
+      let active=false;
+      for(const line of lines){
+        if(line==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch")active=true;
+        if(line.startsWith("NALANDA_NATIVE_A_STEP:")){
+          if(!active || count>=steps.length || line!=="NALANDA_NATIVE_A_STEP:"+steps[count])invalid=true;
+          else count++;
+        }
+        if(line.includes("testNoRemoteJourney]' failed") && failedCase.test(frameworkLine(line))){
+          if(!active)invalid=true;
+          closed=true; active=false;
+        }
+      }
+    }
     let activeA=false;
-    for(const raw of stream.toString("utf8").split(/\r?\n/)) {
+    for(const raw of lines) {
       if(raw.startsWith("NALANDA_NATIVE_SCENARIO:")){activeA=protocolGood && raw==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch";continue;}
       const context=activeA?"A-clean-launch" as const:"UNKNOWN" as const;
       const record=(category:string,state:Diagnostic["state"]="UNKNOWN",sourceBound=false):Diagnostic=>({category,context,state,sourceBound});
@@ -361,16 +383,17 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
       }
       // Only a fixed framework prefix/target/domain escapes as an enum. Payloads,
       // numeric codes, timestamps, process IDs and UserInfo are discarded whole.
-      const framework=raw.replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}(?:[+-][0-9]{4})? xcodebuild\[[0-9]+:[0-9]+\] /,"");
+      const framework=frameworkLine(raw);
       const domain=/^Error Domain=(XCTestErrorDomain|IDELaunchErrorDomain|FBSOpenApplicationServiceErrorDomain|RBSRequestErrorDomain) Code=-?[0-9]{1,6}(?: [^\r\n]*)?$/.exec(framework);
       if(domain)return {firstKnownDiagnostic:record(domains[domain[1] as keyof typeof domains])};
       if(/^(?:xcodebuild: error: |UI Testing Failure: )Failed to launch com\.nalandaps\.erp(?:: [^\r\n]*)?$/.test(framework))return {firstKnownDiagnostic:record("FRAMEWORK_APP_LAUNCH_MARKER")};
-      if(/^Test Case '-\[NativeJourney\.NativeJourney testNoRemoteJourney\]' failed \([0-9]+(?:\.[0-9]+)? seconds\)\.$/.test(framework))return {firstKnownDiagnostic:record("XCTEST_CASE_FAILED_MARKER")};
+      if(failedCase.test(framework))return {firstKnownDiagnostic:record("XCTEST_CASE_FAILED_MARKER")};
     }
     return {firstKnownDiagnostic:null as Diagnostic|null};
   };
   const out=parse(stdout),err=parse(stderr);
-  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation:protocolGood?protocol.scenarios.find(row=>row.assertion==="NOT_COMPLETED")?.scenario??"UNKNOWN":"UNKNOWN",protocolStatus:protocol.status,stdout:out,stderr:err};
+  const lastCleanLaunchStep=closed && !invalid && count>0 ? steps[count-1]??"UNKNOWN" : "UNKNOWN";
+  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,protocolStatus:protocol.status,stdout:out,stderr:err};
 }
 export function nativeIdentity(input: {source: string; tree: string; packageHash: string; run: string|undefined; attempt: string|undefined}) {
   const sha = (v: string, n: number) => new RegExp(`^[a-f0-9]{${n}}$`).test(v) ? v : null;

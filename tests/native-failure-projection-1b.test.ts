@@ -667,6 +667,36 @@ it("handles unavailable controller capture and nonstandard error objects without
 const aBegin="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch";
 const swiftAssertion=(message:string,line=20,filename=source.absolutePath)=>filename+":"+line+": error: -[NativeJourney.NativeJourney testNoRemoteJourney] : "+message;
 const journeyDiagnostic=(out:string,err="",passed=false,binding:PublicSource=source)=>appleJourneyDiagnostic(streams(out),streams(err),binding,passed);
+const aEntry=(id:string)=>"NALANDA_NATIVE_A_STEP:"+id;
+const aFailed="Test Case '-[NativeJourney.NativeJourney testNoRemoteJourney]' failed (12.34 seconds).";
+const aSteps=["LAUNCH","WELCOME","ABSENCE","PROFILE","VERSION"];
+it.each(aSteps)("A launch checkpoint observes only entry through %s",step=>{
+ const trace=[aBegin,...aSteps.slice(0,aSteps.indexOf(step)+1).map(aEntry),secret,hostPath,pin,aFailed].join("\r\n");
+ const actual=journeyDiagnostic(trace);
+ expect(actual.lastCleanLaunchStep).toBe(step);
+ expect(actual.stdout.firstKnownDiagnostic).toEqual({category:"XCTEST_CASE_FAILED_MARKER",context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});
+ expect(actual.scenarioObservation).toBe("A-clean-launch");excluded(actual);
+});
+it.each([
+ ["no step",[aBegin,aFailed],""],
+ ["missing first",[aBegin,aEntry("WELCOME"),aFailed],""],
+ ["duplicate",[aBegin,aEntry("LAUNCH"),aEntry("LAUNCH"),aFailed],""],
+ ["payload",[aBegin,aEntry("LAUNCH"),aEntry(secret),aFailed],""],
+ ["before start",[aEntry("LAUNCH"),aBegin,aFailed],""],
+ ["late",[aBegin,aEntry("LAUNCH"),aFailed,aEntry("WELCOME")],""],
+ ["cross stream",[aBegin,aEntry("LAUNCH"),aFailed],aEntry("WELCOME")],
+ ["split failure",[aBegin,aEntry("LAUNCH")],aFailed],
+ ["completed",[aBegin,aEntry("LAUNCH"),"NALANDA_NATIVE_SCENARIO:PASS:A-clean-launch",aFailed],""],
+ ["no terminal",[aBegin,aEntry("LAUNCH")],""],
+] as [string,string[],string][])("A launch checkpoint withholds %s",(_title,lines,other)=>{
+ const actual=journeyDiagnostic(lines.join("\n"),other);
+ expect(actual.lastCleanLaunchStep).toBe("UNKNOWN");excluded(actual);
+});
+it("A launch checkpoint respects source and process gates",()=>{
+ const trace=[aBegin,aEntry("LAUNCH"),aFailed].join("\n");
+ expect(journeyDiagnostic(trace,"",true).lastCleanLaunchStep).toBe("UNKNOWN");
+ expect(journeyDiagnostic(trace,"",false,{...source,lineCount:0}).lastCleanLaunchStep).toBe("UNKNOWN");
+});
 it.each([["Welcome back","LOCKED"],["NO REMOTE SERVER CONFIGURED","NO_REMOTE_PROFILE"],["App 0.1.0","VERSION"]])("projects only source-bound A expected state %s",(label,state)=>{
  const actual=journeyDiagnostic(aBegin+"\n"+swiftAssertion("XCTAssertTrue failed - Expected native state: "+label));expect(actual.stdout.firstKnownDiagnostic).toEqual({category:"XCTEST_EXPECTED_STATE_NOT_FOUND",context:"A-clean-launch",state,sourceBound:true});excluded(actual);
 });
@@ -1228,4 +1258,37 @@ it("keeps F refusal and zero queue mandatory after both exact draft-input confir
  const source=readFileSync("apps/nalanda-cross-platform/tests/native/android.ts","utf8");const f=source.slice(source.indexOf('await record("F-remote-reference-draft-refusal"'),source.indexOf('await record("D-explicit-lock-and-os-background"'));
  expect(f).toContain('await a.confirmedDraftInput("Synthetic purpose", "Student, vendor or purpose")');expect(f).toContain('await a.confirmedDraftInput("1.00", "Amount (₹)")');
  expect(f).toContain('await a.tap("Save encrypted draft")');expect(f).toContain('await a.text("Connect once and download current reference data before creating an offline draft."); await a.text("0 items")');
+});
+
+function appleLightHandoff() {
+ const lines=readFileSync("apps/nalanda-cross-platform/tests/native/execute.ts","utf8").split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+ const once=(prefix:string)=>{
+  const matches=lines.flatMap((line,index)=>line.startsWith(prefix)?[index]:[]);
+  expect(matches,prefix).toHaveLength(1);
+  return matches[0]!;
+ };
+ const light=once('await verifyAppleAppearance(command,serial,"light",setup)');
+ expect(lines.filter(line=>line.includes('verifyAppleAppearance(command,serial,"light",setup)'))).toHaveLength(1);
+ return {lines,once,light};
+}
+
+it("Apple light handoff requires a built runner and a verified copy before setting appearance",()=>{
+ const {lines,once,light}=appleLightHandoff();
+ const build=once('await xcode("ios-build-ui-runner",');
+ const copy=once('activeOperation="IOS_COPIED_PACKAGE_DIGEST";');
+ expect(lines[build]).toContain('platform=iOS Simulator,id=${serial}');
+ expect(build).toBeLessThan(copy);
+ expect(lines[copy]).toContain('copiedHash=packageDigest(copied);assert(copiedHash===packageHash,"IOS_TEST_TARGET_PACKAGE_SUBSTITUTED");');
+ expect(copy).toBeLessThan(light);
+});
+
+it("Apple light handoff leaves no intervening work before the owned no-remote journey",()=>{
+ const {lines,once,light}=appleLightHandoff();
+ const args=once('const testArgs=["test-without-building",');
+ const journey=once('await xcode("ios-real-ui-journey",[...testArgs,');
+ expect(lines[args]).toContain('platform=iOS Simulator,id=${serial}');
+ expect(args).toBeLessThan(light);
+ expect(lines[light]).toBe('await verifyAppleAppearance(command,serial,"light",setup);');
+ expect(journey).toBe(light+1);
+ expect(lines[journey]).toContain('"-only-testing:NativeJourney/NativeJourney/testNoRemoteJourney"');
 });

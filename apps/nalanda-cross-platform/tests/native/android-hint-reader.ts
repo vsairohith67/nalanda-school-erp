@@ -14,17 +14,45 @@ const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex")
 const refusal = "ANDROID_NATIVE_HINT_CAPTURE_REFUSED";
 export type HelperStage = "android-helper-install"|"android-helper-uninstall";
 export type HelperRun = (args: string[], stage?: HelperStage, rejectStderr?: boolean) => Promise<string>;
+// Fixed diagnostic categories only. They never authorise a failed capture.
+export const nativeHintGuards = ["NONCE","AUTOMATION","SERVICE_INFO","SERVICE_CONFIGURATION","IDLE_READINESS","ROOT_OWNERSHIP","WINDOW_OWNERSHIP","DISPLAY_REGION","ROOT_VISIBILITY","NODE_TREE","SERIALIZATION"] as const;
+export type NativeHintGuard = typeof nativeHintGuards[number];
+export type HintCaptureFailure = {
+  stage: "ADMISSION"|"INSTRUMENTATION"|"BUNDLE"|"CANONICAL_TREE"|"RECONCILIATION";
+  guard: "ADMISSION"|"INSTRUMENTATION_OPERATION"|"FINAL_FRAME"|"PAYLOAD_METADATA"|"PAYLOAD_INTEGRITY"|"UTF8_XML_FRAME"|"TREE_FRAMING"|"TREE_STRUCTURE"|"TREE_ENTITY"|"TREE_ATTRIBUTE"|"TREE_METADATA"|"TREE_ATTRIBUTE_SCOPE"|"TREE_SECRET_REDACTION"|"TREE_SECRET_ANCESTRY"|"TREE_COMPLETION"|"NATIVE_REFUSAL"|"HOST_SETTLEMENT"|"INSTALLED_IDENTITY"|"OWNED_STOP"|"PROCESS_QUERY"|"PROCESS_ABSENCE";
+  nativeGuard?: NativeHintGuard;
+};
+function noteHintGuard(trace: HintCaptureFailure|undefined, stage: HintCaptureFailure["stage"], guard: HintCaptureFailure["guard"]) {
+  if(trace){trace.stage=stage;trace.guard=guard;}
+}
+/** A failure-only exact frame projection. It never returns XML or capture authority. */
+export function projectNativeHintRefusal(output:string,nonce:string):NativeHintGuard|null {
+  if(typeof output!=="string" || typeof nonce!=="string" || !/^[a-f0-9]{32}$/.test(nonce) || Buffer.byteLength(output,"utf8")>1024) return null;
+  const fields=new Map<string,string>();let finished=false;
+  for(const line of output.split(/\r?\n/)) {
+    if(line==="")continue;
+    if(line==="INSTRUMENTATION_CODE: 0"){if(finished)return null;finished=true;continue;}
+    const match=/^INSTRUMENTATION_RESULT: (nps_[a-z0-9]+)=(.*)$/.exec(line);
+    if(finished || !match || !["nps_protocol","nps_nonce","nps_status","nps_guard"].includes(match[1]) || fields.has(match[1]))return null;
+    fields.set(match[1],match[2]);
+  }
+  if(!finished || fields.size!==4 || fields.get("nps_protocol")!==protocol || fields.get("nps_nonce")!==nonce || fields.get("nps_status")!=="REFUSED")return null;
+  return nativeHintGuards.find(value=>value===fields.get("nps_guard"))??null;
+}
+
 export type HelperState = {
   absent: boolean; installAttempts: number; installed: boolean; hashVerified: boolean;
   captures: number; remote: "NOT_EXECUTED"|"SETTLED"|"UNKNOWN";
   cleanup: "NOT_EXECUTED"|"VERIFIED"|"UNRECONCILED";
+  captureFailure?: Readonly<HintCaptureFailure>;
 };
 export function helperState(): HelperState {
   return {absent:false,installAttempts:0,installed:false,hashVerified:false,captures:0,remote:"NOT_EXECUTED",cleanup:"NOT_EXECUTED"};
 }
 
 /** Only a complete, request-bound final instrumentation Bundle is a capture. */
-export function parseHintBundle(output: string, nonce: string): string {
+export function parseHintBundle(output: string, nonce: string, trace?:HintCaptureFailure): string {
+  noteHintGuard(trace,"BUNDLE","FINAL_FRAME");
   assert(/^[a-f0-9]{32}$/.test(nonce) && Buffer.byteLength(output,"utf8") <= 100000, refusal);
   const fields = new Map<string,string>();let finished = false;
   const allowed = new Set(["nps_protocol","nps_nonce","nps_status","nps_payload","nps_bytes","nps_sha256"]);
@@ -36,15 +64,19 @@ export function parseHintBundle(output: string, nonce: string): string {
     fields.set(match[1],match[2]);
   }
   assert(finished && fields.size === 6 && fields.get("nps_protocol") === protocol && fields.get("nps_nonce") === nonce && fields.get("nps_status") === "PASS",refusal);
+  noteHintGuard(trace,"BUNDLE","PAYLOAD_METADATA");
   const encoded = fields.get("nps_payload")!, size = fields.get("nps_bytes")!, sha = fields.get("nps_sha256")!;
   assert(/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) && /^(?:[1-9][0-9]{0,4})$/.test(size) && /^[a-f0-9]{64}$/.test(sha),refusal);
+  noteHintGuard(trace,"BUNDLE","PAYLOAD_INTEGRITY");
   const bytes=Buffer.from(encoded,"base64");
   assert(bytes.length > 0 && bytes.length <= limit && bytes.length === Number(size) && bytes.toString("base64") === encoded && digest(bytes) === sha,refusal);
+  noteHintGuard(trace,"BUNDLE","UTF8_XML_FRAME");
   const xml=bytes.toString("utf8");
   assert(Buffer.from(xml,"utf8").equals(bytes) && xml.startsWith("<hierarchy>") && xml.endsWith("</hierarchy>") && !/<!|<\?/.test(xml),refusal);
-  return canonicalHintXml(xml);
+  return canonicalHintXml(xml,trace);
 }
-function canonicalHintXml(xml:string):string {
+function canonicalHintXml(xml:string,trace?:HintCaptureFailure):string {
+  noteHintGuard(trace,"CANONICAL_TREE","TREE_FRAMING");
   // This protocol has only hierarchy/node elements and attributes: no text, DTD or PI.
   const tags:string[]=[];let start=0,quote="";
   for(let i=0;i<xml.length;i++) {
@@ -57,6 +89,7 @@ function canonicalHintXml(xml:string):string {
   let depth=0, roots=0, nodes=0, rootNodes=0;const secrets:boolean[]=[];const canonical:string[]=[];
   const named:Record<string,string>={amp:"&",lt:"<",gt:">",quot:'"',apos:"'"};
   const decode=(value:string)=>{
+    noteHintGuard(trace,"CANONICAL_TREE","TREE_ENTITY");
     assert(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value) && !/&(?!(?:amp|lt|gt|quot|apos|#[0-9]+|#x[a-fA-F0-9]+);)/.test(value),refusal);
     return value.replace(/&([^;]+);/g,(_all,entity:string)=>{
       if(Object.hasOwn(named,entity))return named[entity];
@@ -66,6 +99,7 @@ function canonicalHintXml(xml:string):string {
   };
   const escape=(value:string)=>value.replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll("'","&apos;");
   for(const tag of tags) {
+    noteHintGuard(trace,"CANONICAL_TREE","TREE_STRUCTURE");
     if(tag==="<hierarchy>"){assert(depth===0 && roots++===0,refusal);depth++;secrets.push(false);canonical.push(tag);}
     else if(tag==="</hierarchy>"){assert(depth===1,refusal);depth--;secrets.pop();canonical.push(tag);}
     else if(tag==="</node>"){assert(depth>1,refusal);depth--;secrets.pop();canonical.push(tag);}
@@ -76,18 +110,25 @@ function canonicalHintXml(xml:string):string {
       const attr=/\s+([\w-]+)=(?:"([^"<]*)"|'([^'<]*)')/y;
       while(at<tag.length) {
         attr.lastIndex=at;const item=attr.exec(tag);if(!item)break;
+        noteHintGuard(trace,"CANONICAL_TREE","TREE_ATTRIBUTE");
         assert(!attrs.has(item[1]),refusal);attrs.set(item[1],decode(item[2]??item[3]));at=attr.lastIndex;
       }
+      noteHintGuard(trace,"CANONICAL_TREE","TREE_ATTRIBUTE");
       assert(/^\s*\/?>$/.test(tag.slice(at)),refusal);
       const metadata=["package","class","password","focused","clickable","enabled","bounds"],values=["text","content-desc","resource-id","hint"];
+      noteHintGuard(trace,"CANONICAL_TREE","TREE_METADATA");
       assert(metadata.every(key=>attrs.has(key)) && attrs.get("package")==="com.nalandaps.erp" && ["password","focused","clickable","enabled"].every(key=>/^(?:true|false)$/.test(attrs.get(key)!)) && /^\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]$/.test(attrs.get("bounds")!),refusal);
+      noteHintGuard(trace,"CANONICAL_TREE","TREE_ATTRIBUTE_SCOPE");
       assert([...attrs.keys()].every(key=>metadata.includes(key)||values.includes(key)),refusal);
+      noteHintGuard(trace,"CANONICAL_TREE","TREE_SECRET_REDACTION");
       assert(attrs.get("password")==="true" ? values.every(key=>!attrs.has(key)) : values.every(key=>attrs.has(key)),refusal);
+      noteHintGuard(trace,"CANONICAL_TREE","TREE_SECRET_ANCESTRY");
       const secret=attrs.get("password")==="true";assert(!secrets.includes(true)||secret,refusal);
       canonical.push("<node "+[...attrs].map(([key,value])=>`${key}="${escape(value)}"`).join(" ")+(tag.endsWith("/>")?"/>":">"));
       if(!tag.endsWith("/>")){depth++;secrets.push(secret);}
     }
   }
+  noteHintGuard(trace,"CANONICAL_TREE","TREE_COMPLETION");
   assert(roots===1 && nodes>0 && rootNodes===1 && depth===0 && secrets.length===0,refusal);
   return canonical.join("");
 }
@@ -299,22 +340,35 @@ export class AndroidHintReader {
     assert(sum===`${this.artifact.sha256}  ${file}`,"ANDROID_HINT_READER_INSTALLED_HASH_REFUSED");
   }
   async capture() {
-    assert(this.state.hashVerified && this.state.cleanup==="NOT_EXECUTED" && this.state.remote!=="UNKNOWN" && this.state.captures<1000,refusal);
-    const nonce=randomBytes(16).toString("hex");this.state.remote="UNKNOWN";this.captureInFlight=true;
+    const trace:HintCaptureFailure={stage:"ADMISSION",guard:"ADMISSION"};
     try {
-      const output=await this.run(["shell","am","instrument","-w","-r","-e","nonce",nonce,hintReaderComponent]);
-      const xml=parseHintBundle(output,nonce);
-      await this.reconcile();this.state.captures++;return xml;
+      assert(this.state.hashVerified && this.state.cleanup==="NOT_EXECUTED" && this.state.remote!=="UNKNOWN" && this.state.captures<1000,refusal);
+    } catch(error) {this.state.captureFailure=Object.freeze({...trace});throw error;}
+    const nonce=randomBytes(16).toString("hex");this.state.remote="UNKNOWN";this.captureInFlight=true;
+    let output="";
+    try {
+      noteHintGuard(trace,"INSTRUMENTATION","INSTRUMENTATION_OPERATION");
+      output=await this.run(["shell","am","instrument","-w","-r","-e","nonce",nonce,hintReaderComponent]);
+      const xml=parseHintBundle(output,nonce,trace);
+      await this.reconcile(trace);this.state.captures++;return xml;
     } catch(error) {
+      const nativeGuard=trace.stage==="BUNDLE"?projectNativeHintRefusal(output,nonce):null;
+      const failure:HintCaptureFailure=nativeGuard?{stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard}:{...trace};
+      this.state.captureFailure=Object.freeze(failure);
       if(error instanceof Error && /^QA_PROCESS_[A-Z_]+$/.test(error.message))throw error;
       throw Error(refusal);
     } finally {this.captureInFlight=false;}
   }
-  private async reconcile() {
+  private async reconcile(trace?:HintCaptureFailure) {
+    noteHintGuard(trace,"RECONCILIATION","HOST_SETTLEMENT");
     assert(this.hostSettled(),"ANDROID_HINT_READER_REMOTE_UNRECONCILED");
+    noteHintGuard(trace,"RECONCILIATION","INSTALLED_IDENTITY");
     await this.verifyInstalled();
+    noteHintGuard(trace,"RECONCILIATION","OWNED_STOP");
     await this.run(["shell","am","force-stop",hintReaderPackage]);
+    noteHintGuard(trace,"RECONCILIATION","PROCESS_QUERY");
     const names=(await this.run(["shell","ps","-A","-o","NAME"],undefined,true)).split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    noteHintGuard(trace,"RECONCILIATION","PROCESS_ABSENCE");
     assert(names.length>1 && names[0]==="NAME" && names.length<=1000 && names.slice(1).every(s=>s.length<=256 && !/\s/.test(s) && !s.endsWith("+")) && !names.slice(1).some(s=>s===hintReaderPackage || s.startsWith(hintReaderPackage+":")),"ANDROID_HINT_READER_REMOTE_UNRECONCILED");
     // API35 binder-death/AMS cleanup tears down this helper's automation when its
     // verified-owned process dies. This proves helper settlement, not global OS idleness.

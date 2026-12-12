@@ -70,7 +70,7 @@ export function captureCustodyChild(options: { command: string; args: string[]; 
   return { process: processResult, receipt, evidenceComplete, stdout: stdout.subarray(0, custodyStreamLimit).toString("utf8"), stderr: stderr.subarray(0, custodyStreamLimit).toString("utf8"), output, metadata, nativeMetadataValid };
 }
 
-const stages = [["wrapper-start.json", "WRAPPER_ENTRY"], ["module-start.json", "MODULE_INITIALIZATION_STARTED"], ["module-ready.json", "MODULE_INITIALIZATION_FINISHED"], ["metadata-written.json", "PROCESS_METADATA_FINISHED"], ["helper-entry.json", "HELPER_ENTRY"], ["helper-exit.json", "HELPER_EXIT"]] as const;
+const stages = [["wrapper-start.json", "WRAPPER_ENTRY"], ["module-start.json", "MODULE_INITIALIZATION_STARTED"], ["module-ready.json", "MODULE_INITIALIZATION_FINISHED"], ["metadata-lookup.json", "PROCESS_LOOKUP_FINISHED"], ["metadata-policy.json", "POLICY_READ_FINISHED"], ["metadata-encoded.json", "METADATA_ENCODING_FINISHED"], ["metadata-written.json", "PROCESS_METADATA_FINISHED"], ["helper-entry.json", "HELPER_ENTRY"], ["helper-exit.json", "HELPER_EXIT"]] as const;
 export function readCustodyStages(directory: string) {
   let previous = 0;
   return stages.map(([file, stage]) => {
@@ -109,16 +109,32 @@ function Write-A4Stage { param([string]$Name,[string]$Stage,[Nullable[int]]$Exit
 # The first marker uses .NET only, before native module initialization.
 Write-A4Stage 'wrapper-start.json' 'WRAPPER_ENTRY'
 Write-A4Stage 'module-start.json' 'MODULE_INITIALIZATION_STARTED'
+# Both the native metadata writer and the controlled helper require Utility.
+# Select Desktop's own module once instead of relying on implicit cmdlet discovery.
+try {
+ Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop
+} catch {
+ # Do not invoke or implicitly reload the failed module to report its own failure.
+ Write-A4Literal 'initialization-failure.json' '{"stage":"NATIVE_UTILITY_INITIALIZATION"}'
+ [Console]::Error.WriteLine('CUSTODY_FIXTURE_INITIALIZATION_FAILED')
+ exit 1
+}
 try {
  Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Security','Microsoft.PowerShell.Security.psd1')) -ErrorAction Stop
  Write-A4Stage 'module-ready.json' 'MODULE_INITIALIZATION_FINISHED'
  $nativeProcess=[Diagnostics.Process]::GetCurrentProcess()
- $metadata=[ordered]@{executable=$nativeProcess.MainModule.FileName;version=$PSVersionTable.PSVersion.ToString();is64Bit=[Environment]::Is64BitProcess;languageMode=$ExecutionContext.SessionState.LanguageMode.ToString();effectivePolicy=(Microsoft.PowerShell.Security\\Get-ExecutionPolicy).ToString();pid=$PID;creationUtc=$nativeProcess.StartTime.ToUniversalTime().ToString('o')}
- Write-A4Literal 'helper-process.json' ($metadata|ConvertTo-Json -Compress)
+ $metadata=[ordered]@{executable=$nativeProcess.MainModule.FileName;version=$PSVersionTable.PSVersion.ToString();is64Bit=[Environment]::Is64BitProcess;languageMode=$ExecutionContext.SessionState.LanguageMode.ToString();pid=$PID;creationUtc=$nativeProcess.StartTime.ToUniversalTime().ToString('o')}
+ # Keep the same durable stage format. No process or policy values are exported.
+ Write-A4Stage 'metadata-lookup.json' 'PROCESS_LOOKUP_FINISHED'
+ $metadata['effectivePolicy']=(Microsoft.PowerShell.Security\\Get-ExecutionPolicy).ToString()
+ Write-A4Stage 'metadata-policy.json' 'POLICY_READ_FINISHED'
+ $metadataJson=$metadata|Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress
+ Write-A4Stage 'metadata-encoded.json' 'METADATA_ENCODING_FINISHED'
+ Write-A4Literal 'helper-process.json' $metadataJson
  Write-A4Stage 'metadata-written.json' 'PROCESS_METADATA_FINISHED'
 } catch {
  $failure=[ordered]@{stage='NATIVE_SECURITY_INITIALIZATION';errorId=([string]$_.FullyQualifiedErrorId).Substring(0,[Math]::Min(160,([string]$_.FullyQualifiedErrorId).Length));exceptionType=$_.Exception.GetType().FullName}
- Write-A4Literal 'initialization-failure.json' ($failure|ConvertTo-Json -Compress)
+ Write-A4Literal 'initialization-failure.json' ($failure|Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress)
  [Console]::Error.WriteLine('CUSTODY_FIXTURE_INITIALIZATION_FAILED')
  exit 1
 }

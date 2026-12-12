@@ -16,8 +16,9 @@ final class NativeJourney: XCTestCase {
         if !button.isHittable { app.swipeUp() }
         XCTAssertTrue(button.isHittable); XCTAssertTrue(button.isEnabled); button.tap()
     }
-    func locked() {
+    func locked(observeCleanLaunch: Bool = false) {
         require("Welcome back")
+        if observeCleanLaunch { print("NALANDA_NATIVE_A_STEP:ABSENCE") }
         for value in ["April fee", "Science lab supplies", "Hall booking", "Recent drafts"] { XCTAssertFalse(text(value).exists) }
     }
     func unlock(_ value: String) {
@@ -29,7 +30,14 @@ final class NativeJourney: XCTestCase {
         continueAfterFailure = false
         XCTContext.runActivity(named: "A-clean-launch") { _ in
             print("NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch")
-            app.launch(); locked(); require("NO REMOTE SERVER CONFIGURED"); require("App 0.1.0")
+            print("NALANDA_NATIVE_A_STEP:LAUNCH")
+            app.launch()
+            print("NALANDA_NATIVE_A_STEP:WELCOME")
+            locked(observeCleanLaunch: true)
+            print("NALANDA_NATIVE_A_STEP:PROFILE")
+            require("NO REMOTE SERVER CONFIGURED")
+            print("NALANDA_NATIVE_A_STEP:VERSION")
+            require("App 0.1.0")
             print("NALANDA_NATIVE_SCENARIO:PASS:A-clean-launch")
         }
         XCTContext.runActivity(named: "B-invalid-pin") { _ in

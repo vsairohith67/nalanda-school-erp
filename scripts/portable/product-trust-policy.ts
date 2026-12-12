@@ -77,6 +77,41 @@ function privatePath(file:string,directory=false){
 }
 function privateBytes(file:string,max:number){const s=privatePath(file);requireInput(s.size<=max,"PRODUCTION_CUSTODY_BOUND");const b=readFileSync(file),after=lstatSync(file);requireInput(s.ino===after.ino&&s.mtimeMs===after.mtimeMs&&s.ctimeMs===after.ctimeMs&&b.length===s.size,"PRODUCTION_CUSTODY_CHANGED");return b;}
 
+// A pre-staged envelope must never dirty the exact Git checkout. Its directory
+// is bound to the raw verified authorization, including operation and run.
+// This reader supplies bytes only. verifyInputs and checkDocument still decide.
+export function registeredPrebuildBundle(workspace:string,custody:string,authorizationSha256:string) {
+ const outside=(parent:string,child:string)=>{
+  const relative=path.relative(parent,child);
+  return relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative);
+ };
+ requireInput(typeof authorizationSha256==="string"&&HEX.test(authorizationSha256),"PRODUCT_INPUT_AUTHORIZATION_DIGEST");
+ requireInput(path.isAbsolute(workspace)&&path.resolve(workspace)===workspace&&path.isAbsolute(custody)&&path.resolve(custody)===custody&&outside(workspace,custody),"PRODUCT_INPUT_CHECKOUT_OVERLAP");
+ const root=path.join(custody,"inputs-"+authorizationSha256),blobs=path.join(root,"blobs");
+ requireInput(outside(root,workspace),"PRODUCT_INPUT_CHECKOUT_OVERLAP");
+ const pins=[custody,root,blobs].map(dir=>({dir,stat:privatePath(dir,true)}));
+ const assertDirs=()=>{
+  for(const {dir,stat} of pins){
+   const current=privatePath(dir,true);
+   requireInput(current.dev===stat.dev&&current.ino===stat.ino,"PRODUCTION_CUSTODY_CHANGED");
+  }
+ };
+ const read=(file:string,limit:number)=>{
+  assertDirs();
+  const data=privateBytes(file,limit);
+  assertDirs();
+  return data;
+ };
+ const envelope=read(path.join(root,"envelope.json"),12*1024*1024);
+ const reader=(id:string)=>{
+  requireInput(typeof id==="string"&&HEX.test(id),"PRODUCT_BLOB_NAME");
+  const data=read(path.join(blobs,id),1024*1024*1024);
+  requireInput(hashBytes(data)===id,"PRODUCT_BLOB_CONTENT_CHANGED");
+  return data;
+ };
+ return {envelope,reader};
+}
+
 /** Runtime loader has fixed checked-in trust and custody paths. Environment
  * claims are observations cross-checked against the signed authorization. */
 export function loadProductionInputPolicy(workspace=process.cwd(),operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"ACQUIRE_DEPENDENCIES_ONLY"="BUILD_SCAN_ONLY_NOT_ADMITTED"){
@@ -109,5 +144,9 @@ export function loadProductionInputPolicy(workspace=process.cwd(),operation:"BUI
   try{writeSync(fd,JSON.stringify({authorizationSha256:policy.authorizationSha256,identity,consumedAt:Date.now()}));fsyncSync(fd);}finally{closeSync(fd);}
   const dir=openSync(registration.custodyDirectory,"r");try{fsyncSync(dir);}finally{closeSync(dir);}
  };
- return {policy,guard,claim,custodyDirectory:registration.custodyDirectory};
+ const openInputs=()=>{
+  guard();
+  return registeredPrebuildBundle(workspace,registration.custodyDirectory,policy.authorizationSha256);
+ };
+ return {policy,guard,claim,openInputs,custodyDirectory:registration.custodyDirectory};
 }

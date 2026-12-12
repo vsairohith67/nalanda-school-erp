@@ -23,6 +23,8 @@ public final class SnapshotInstrumentation extends Instrumentation {
     private static final String PROTOCOL = "NPS_NATIVE_HINT_TREE_V1";
     private static final int LIMIT = 65536;
     private String nonce;
+    // Assigned only fixed source literals; never an exception or observed value.
+    private String captureGuard = "NONCE";
     private int count;
     private int windowId;
     private Rect visibleBounds;
@@ -43,21 +45,28 @@ public final class SnapshotInstrumentation extends Instrumentation {
         AccessibilityWindowInfo window = null;
         try {
             require(nonce != null && nonce.matches("[a-f0-9]{32}"));
+            captureGuard = "AUTOMATION";
             UiAutomation automation = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
             require(automation != null);
+            captureGuard = "SERVICE_INFO";
             AccessibilityServiceInfo info = automation.getServiceInfo();
             require(info != null);
+            captureGuard = "SERVICE_CONFIGURATION";
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
             automation.setServiceInfo(info);
             // Same idle bounds as the platform dump; no connection retry or added sleep.
+            captureGuard = "IDLE_READINESS";
             automation.waitForIdle(1000, 10000);
+            captureGuard = "ROOT_OWNERSHIP";
             root = automation.getRootInActiveWindow();
             require(root != null && PRODUCT.contentEquals(root.getPackageName()));
+            captureGuard = "WINDOW_OWNERSHIP";
             windowId = root.getWindowId();
             window = root.getWindow();
             require(window != null && window.isActive() && window.getId() == windowId);
+            captureGuard = "DISPLAY_REGION";
             visibleBounds = new Rect();
             window.getBoundsInScreen(visibleBounds);
             DisplayManager displays = (DisplayManager) getContext().getSystemService(android.content.Context.DISPLAY_SERVICE);
@@ -67,12 +76,16 @@ public final class SnapshotInstrumentation extends Instrumentation {
             Point size = new Point();
             display.getRealSize(size);
             require(size.x > 0 && size.y > 0 && visibleBounds.intersect(0, 0, size.x, size.y));
+            captureGuard = "SERIALIZATION";
             writer = new BoundedBytes();
             XmlSerializer xml = Xml.newSerializer();
             xml.setOutput(writer, "UTF-8");
             xml.startTag(null, "hierarchy");
+            captureGuard = "ROOT_VISIBILITY";
             require(root.isVisibleToUser());
+            captureGuard = "NODE_TREE";
             node(xml, root, false, true, 0);
+            captureGuard = "SERIALIZATION";
             xml.endTag(null, "hierarchy");
             xml.flush();
             byte[] bytes = writer.toByteArray();
@@ -88,6 +101,7 @@ public final class SnapshotInstrumentation extends Instrumentation {
             result.putString("nps_protocol", PROTOCOL);
             result.putString("nps_nonce", nonce != null && nonce.matches("[a-f0-9]{32}") ? nonce : "");
             result.putString("nps_status", "REFUSED");
+            result.putString("nps_guard", captureGuard);
         } finally {
             if (window != null) window.recycle();
             if (root != null) root.recycle();

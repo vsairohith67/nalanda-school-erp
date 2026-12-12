@@ -17,7 +17,15 @@ import type {ProducerCommand} from "./qa-artifact-producer";
 
 export type ProductHarness={classification:"HARNESS_ONLY";command:(command:ProducerCommand,root:string)=>ProducerCommand;signal?:AbortSignal;debianTrust?:{debianKeyringSha256:string;debianSigners:string[]}};
 export function privateFile(file:string,max=1024*1024*1024){const s=lstatSync(file);requireInput(s.isFile()&&!s.isSymbolicLink()&&s.nlink===1&&realpathSync(file)===file&&s.size<=max,"PRODUCT_FILE_UNSAFE");const b=readFileSync(file),after=lstatSync(file);requireInput(b.length===s.size&&s.ino===after.ino&&s.mtimeMs===after.mtimeMs&&s.ctimeMs===after.ctimeMs,"PRODUCT_FILE_CHANGED");return b;}
-export function evidenceReader(root:string):BlobReader {requireInput(path.isAbsolute(root)&&realpathSync(root)===root&&!lstatSync(root).isSymbolicLink(),"PRODUCT_EVIDENCE_ROOT_UNSAFE");return id=>{requireInput(/^[a-f0-9]{64}$/.test(id),"PRODUCT_BLOB_NAME");return privateFile(path.join(root,id));};}
+export function evidenceReader(root:string):BlobReader {
+ requireInput(path.isAbsolute(root)&&realpathSync(root)===root&&!lstatSync(root).isSymbolicLink()&&lstatSync(root).isDirectory(),"PRODUCT_EVIDENCE_ROOT_UNSAFE");
+ return id=>{
+  requireInput(typeof id==="string"&&/^[a-f0-9]{64}$/.test(id),"PRODUCT_BLOB_NAME");
+  const data=privateFile(path.join(root,id));
+  requireInput(hashBytes(data)===id,"PRODUCT_BLOB_CONTENT_CHANGED");
+  return data;
+ };
+}
 function write(file:string,bytes:Buffer|string){mkdirSync(path.dirname(file),{recursive:true,mode:0o700});writeFileSync(file,bytes,{flag:"wx",mode:0o600});}
 function objectHash(kind:string,bytes:Buffer){return createHash("sha1").update(`${kind} ${bytes.length}\0`).update(bytes).digest("hex");}
 export function sourceTree(files:SourceFile[]):string {
@@ -148,12 +156,15 @@ export async function productionMain(operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"A
  const controller=new AbortController(),abort=()=>controller.abort();process.once("SIGINT",abort);process.once("SIGTERM",abort);
  let result:any;
  try{const authority=loadProductionInputPolicy(process.cwd(),operation),policy=authority.policy;
- const root=path.resolve("private-prebuild-evidence"),initialReader=evidenceReader(path.join(root,"blobs"));let reader=initialReader;
- const input=verifyInputs(privateFile(path.join(root,"envelope.json"),12*1024*1024),reader,policy);
+ const {envelope,reader:initialReader}=authority.openInputs();let reader:BlobReader=initialReader;
+ const input=verifyInputs(envelope,reader,policy);
  authority.policy.checkDocument(input.document);authority.guard();assertProductionHost(input.document);let preparation;
  if(operation==="ACQUIRE_DEPENDENCIES_ONLY")preparation=acquisitionPreparation(reader(policy.materialsSha256),policy.materialsSha256,input.document,reader);
  authority.claim();
- if(preparation){const acquired=path.join(authority.custodyDirectory,`acquired-${input.document.runId}-${input.document.attempt}-${input.document.architecture}`);await downloadPreparation(preparation,acquired,authority.guard);const downloaded=evidenceReader(path.join(acquired,"blobs"));reader=id=>existsSync(path.join(acquired,"blobs",id))?downloaded(id):initialReader(id);}
+ if(preparation){const acquired=path.join(authority.custodyDirectory,`acquired-${input.document.runId}-${input.document.attempt}-${input.document.architecture}`);await downloadPreparation(preparation,acquired,authority.guard);const downloaded=evidenceReader(path.join(acquired,"blobs"));reader=id=>{
+  requireInput(typeof id==="string"&&/^[a-f0-9]{64}$/.test(id),"PRODUCT_BLOB_NAME");
+  return existsSync(path.join(acquired,"blobs",id))?downloaded(id):initialReader(id);
+ };}
  const acquisition=operation==="ACQUIRE_DEPENDENCIES_ONLY"?verifyAcquisitionPlan(reader(policy.materialsSha256),policy.materialsSha256,input.document,reader):undefined;
  result=await runProductBuildScan(process.cwd(),input,reader,undefined,controller.signal,{directory:authority.custodyDirectory,guard:authority.guard,debianKeyringSha256:policy.debianKeyringSha256,debianSigners:policy.debianSigners},acquisition);
  }catch(error){result={contract:"NALANDA_PRODUCT_BUILD_SCAN_RESULT_V1",classification:"BUILD_SCAN_ONLY_NOT_ADMITTED",complete:false,inputDecision:"REFUSED",product:"NOT_BUILT",runtimeAdmission:"EXTERNAL_RUNTIME_BLOCKED",admitted:false,releaseCleared:false,failure:code(error),processes:[]};}
