@@ -4,7 +4,30 @@ import { producerProcess, type ProducerProcessObserver } from "../../../../scrip
 import { androidDraftSaveReport, androidState, androidQueueCount, androidInputKey, androidInputFields, type AndroidInputLabel, androidCause, childCause, controlKey, stateKey, processMetadata } from "./diagnostics";
 
 type AcquisitionFailure = {predicate:string;cause:string;kind:string;child:ReturnType<typeof processMetadata>|null};
-type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null};
+// F only. These are exact display categories from the existing state projection.
+// They cannot establish Save delivery, viewport movement or a successful assertion.
+const refusalNoticeKeys = ["VALIDATION_TYPE","VALIDATION_SUMMARY","VALIDATION_AMOUNT","REFERENCE_REQUIRED","VAULT_UNAVAILABLE","LOCAL_SAVED"] as const;
+function refusalFrame(state:ReturnType<typeof androidState>,afterReveals:number) {
+  const save=state.controls.SAVE, notice=state.draftSaveNotice;
+  const field=(value?:string)=>value==="NONE"||value==="ONE"||value==="MULTIPLE"||value==="CONFLICT"?value:"UNKNOWN";
+  return {
+    afterReveals,
+    noticeElementObserved:notice.noticeElementObserved,
+    exactKnownNotices:refusalNoticeKeys.filter(key=>notice.exactKnownNotices.includes(key)),
+    purpose:field(state.inputMatches.DRAFT_PURPOSE?.category),
+    amount:field(state.inputMatches.DRAFT_AMOUNT?.category),
+    save:!save?"UNKNOWN":save.count===0?"NONE":save.count>1?"MULTIPLE":
+      save.actionable===1&&save.enabled===1?"ONE_ENABLED_ACTIONABLE":"ONE_OTHER",
+    noRemoteBanner:state.states.NO_REMOTE_BANNER,
+    queueCount:state.queueCount,
+  } as const;
+}
+type RefusalFrame=ReturnType<typeof refusalFrame>;
+type RefusalWindow={
+  firstEvaluated:RefusalFrame|null;lastEvaluated:RefusalFrame|null;completedReveals:number;
+  everKnownNotices:RefusalFrame["exactKnownNotices"];everNoticeElementObserved:boolean;
+};
+type WaitObservation = {predicate:string;completed:boolean;successfulTrees:number;negativeObservations:number;acquisitionFailures:number;lastAcquisition:AcquisitionFailure|null;refusalWindow?:RefusalWindow};
 type DraftObservationPhase="PRECHECK"|"WORKSPACE_CAPTURE"|"SECURITY_TAP"|"SECURITY_CAPTURE"|"DIAGNOSTIC_TAP"|"REPORT_CAPTURE"|"REPORT_PROJECTION";
 type DraftObservationHit="NOT_EVALUATED"|"CLEAR"|"COVERED"|"UNKNOWN";
 type Failure = {predicate:string; context:string[]; cause:string; kind:"ASSERTION"|"UI_ACQUISITION"|"CHILD_PROCESS"|"RETENTION"; elapsedMs:number; lastMilestone:string|null; child:ReturnType<typeof processMetadata>|null; state:ReturnType<typeof androidState>|null; stateAgeMs:number|null; acquisitionFailures:number; lastAcquisitionCause:string|null;lastAcquisition:AcquisitionFailure|null;successfulTrees:number;negativePredicateObservations:number;waitObservation:WaitObservation|null;draftSaveObservation?:(ReturnType<typeof androidDraftSaveReport>&{collection:string;cause?:string;phase:DraftObservationPhase;lastTapHit:DraftObservationHit})};
@@ -231,6 +254,8 @@ export class Android {
   private successfulTrees=0;
   private negativePredicateObservations=0;
   private waitObservation:WaitObservation|null=null;
+  // Weak keys bind a comparison to the actual parsed tree without retaining it.
+  private readonly refusalStates=new WeakMap<UiNode[],ReturnType<typeof androidState>>();
   private lastChild:ReturnType<typeof processMetadata>|null=null;
   private lastChildCause:string|null=null;
   private treeCapture:(()=>Promise<string>)|null=null;
@@ -319,13 +344,18 @@ export class Android {
         xml=await this.step("UI_TREE_READ",()=>this.run(["shell", "cat", "/sdcard/nalanda-native-1b.xml"]));
       }
       const tree=await this.step("UI_TREE_PARSE",()=>nodes(xml));
-      this.cached={value:androidState(tree),at:Date.now()};this.successfulTrees=Math.min(1000,this.successfulTrees+1);return tree;
+      this.cached={value:androidState(tree),at:Date.now()};
+      if(this.waitObservation?.refusalWindow && !this.waitObservation.completed && !this.preservedScenarioFailure)
+        this.refusalStates.set(tree,this.cached.value);
+      this.successfulTrees=Math.min(1000,this.successfulTrees+1);return tree;
     });
   }
   async wait(check:(tree:UiNode[])=>boolean,predicate="GENERIC_WAIT") {return this.waitFor(check,predicate);}
   private async waitFor(check:(tree:UiNode[])=>boolean,predicate:string,reveal?:string,shared?:TextBudget) {
     const observed:WaitObservation={predicate,completed:false,successfulTrees:0,negativeObservations:0,acquisitionFailures:0,lastAcquisition:null};this.waitObservation=observed;
     const budget=shared??textBudget(),deadline=budget.deadline;
+    if(reveal!==undefined && predicate==="STATE_REFERENCE_REFUSAL_WAIT")
+      observed.refusalWindow={firstEvaluated:null,lastEvaluated:null,completedReveals:0,everKnownNotices:[],everNoticeElementObserved:false};
     while(Date.now()<deadline) {
       let tree:UiNode[];
       // Only acquisition belongs in this catch. A contradictory predicate or
@@ -338,12 +368,32 @@ export class Android {
       }
       if(reveal&&Date.now()>=deadline)break;
       const decision=reveal?visibleText(tree,reveal,()=>check(tree)):{ready:check(tree),absent:false};
+      // Skip late captures and rejected predicates. Never substitute the last cached tree.
+      const prior:RefusalWindow|undefined=observed.refusalWindow;
+      if(prior) {
+        const state=this.refusalStates.get(tree);
+        const frame=state?refusalFrame(state,prior.completedReveals):null;
+        observed.refusalWindow={
+          ...prior,
+          firstEvaluated:observed.negativeObservations===0?frame:prior.firstEvaluated,
+          lastEvaluated:frame,
+          everKnownNotices:refusalNoticeKeys.filter(key=>prior.everKnownNotices.includes(key)||frame?.exactKnownNotices.includes(key)),
+          everNoticeElementObserved:prior.everNoticeElementObserved||frame?.noticeElementObserved===true,
+        };
+      }
       if(decision.ready){if(reveal&&Date.now()>=deadline)break;observed.completed=true;return tree;}
       this.negativePredicateObservations=Math.min(1000,this.negativePredicateObservations+1);observed.negativeObservations=Math.min(1000,observed.negativeObservations+1);
       const direction=reveal===undefined?undefined:revealText.get(reveal);
       if(direction&&decision.absent&&budget.movement&&!this.unsettled&&!this.hintCaptureFailed&&budget.swipes<3&&Date.now()<deadline) {
         const args=navigationSwipe(tree,direction);
-        if(args){if(Date.now()>=deadline)break;budget.swipes++;await this.step(`${predicate}_REVEAL`,()=>this.run(args));continue;}
+        if(args){
+          if(Date.now()>=deadline)break;
+          budget.swipes++;
+          await this.step(`${predicate}_REVEAL`,()=>this.run(args));
+          if(observed.refusalWindow && !this.unsettled)
+            observed.refusalWindow={...observed.refusalWindow,completedReveals:Math.min(3,observed.refusalWindow.completedReveals+1)};
+          continue;
+        }
       }
       if(reveal&&Date.now()>=deadline)break;await new Promise(r=>setTimeout(r,500));
     }

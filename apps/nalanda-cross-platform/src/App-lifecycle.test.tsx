@@ -1,15 +1,27 @@
+/// <reference types="node" />
 import {it,expect,vi,beforeEach} from "vitest";
+import { referenceHash, type StoredReference } from "./reference-refresh";
+import { referenceJson } from "../../../lib/native-app/reference-observation";
+import {setImmediate as nextDraftTurn} from "node:timers/promises";
 // UNIT_OR_CONTRACT: real App closures; React scheduling, DOM and vault IO doubled.
-const h=vi.hoisted(()=>({states:[] as any[],refs:[] as any[],effects:[] as any[],s:0,r:0,e:0,visibility:()=>{},sessions:[] as any[]}));
-vi.mock("react",async original=>({...await original<typeof import("react")>(),useState:(initial:any)=>{const i=h.s++;if(!(i in h.states))h.states[i]=typeof initial==="function"?initial():initial;return [h.states[i],(v:any)=>{h.states[i]=typeof v==="function"?v(h.states[i]):v;}];},useRef:(initial:any)=>{const i=h.r++;return h.refs[i]??(h.refs[i]={current:initial});},useMemo:(f:any)=>f(),useEffect:(f:any)=>{h.effects[h.e++]=f;}}));
-vi.mock("./native",()=>({observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:vi.fn(async()=>{}),recordDiagnostic:async()=>{}}));
-vi.mock("./auth",()=>({APP_VERSION:"0.1.0",invalidateNativeCredentialWork:async()=>{},nativeCredentialGeneration:()=>0}));
-vi.mock("./offline-adapter",()=>({NativeOfflineStorageAdapter:class{drafts={list:async()=>[]};references={current:async()=>null};referenceCommit={read:async()=>null};}}));
+const h=vi.hoisted(()=>({states:[] as any[],refs:[] as any[],effects:[] as any[],s:0,r:0,e:0,visibility:()=>{},sessions:[] as any[],stores:new WeakMap<object,any>(),kinds:[] as Array<string|null>,captureUpdates:false,uiUpdates:[] as Array<{kind:string;value:any}>}));
+vi.mock("react",async original=>({...await original<typeof import("react")>(),useState:(initial:any)=>{const i=h.s++;if(!(i in h.states)){const value=typeof initial==="function"?initial():initial;h.states[i]=value;h.kinds[i]=Array.isArray(value)?"drafts":value&&typeof value==="object"&&"summary" in value&&"amount" in value&&"primaryRef" in value?"form":value===""?"text":null;}return [h.states[i],(v:any)=>{const value=typeof v==="function"?v(h.states[i]):v;const kind=h.kinds[i];if(h.captureUpdates&&kind)h.uiUpdates.push({kind,value});h.states[i]=value;}];},useRef:(initial:any)=>{const i=h.r++;return h.refs[i]??(h.refs[i]={current:initial});},useMemo:(f:any)=>f(),useEffect:(f:any)=>{h.effects[h.e++]=f;}}));
+vi.mock("./native",()=>({appProfile:async()=>({name:"SYNTHETIC_QA",origin:null,remoteConfigured:true,minimumServerVersion:"0.1.0",appVersion:"0.1.0"}),observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:vi.fn(async()=>{}),recordDiagnostic:async()=>{}}));
+vi.mock("./auth",()=>({APP_VERSION:"0.1.0",invalidateNativeCredentialWork:async()=>{},nativeCredentialGeneration:()=>0,
+  usableNativeAccess: () => false,
+  refreshNativeTokens: async (session: any) => session.auth.tokens,
+  nativeSessionRequest: async (session: any, _tokens: unknown, operation: string) => session.auth.request(operation),
+  versionAtLeast: (current: string, required: string) => current === required,
+  sha256Hex: async (value: string) => referenceHash(value)
+}));
+vi.mock("./offline-adapter",()=>({NativeOfflineStorageAdapter:class{constructor(private owner:object & { storage?: any }){
+  if (owner.storage) return owner.storage;
+}drafts={list:async()=>h.stores.get(this.owner)?.rows??[],put:(draft:any)=>{const store=h.stores.get(this.owner);if(!store)throw Error("UNIT_UNEXPECTED_DRAFT_WRITE");return store.put(draft,this.owner);}};references={current:async()=>h.stores.get(this.owner)?.reference??null};referenceCommit={read:async()=>null};}}));
 import {App} from "./App";
 import {observeDraftSave,resetLocalCache} from "./native";
 function render(){h.s=h.r=h.e=0;const tree=App();h.effects[1]();return tree;}
 function find(tree:any,predicate:(x:any)=>boolean):any{if(!tree||typeof tree!=="object")return; if(predicate(tree))return tree;for(const child of [tree.props?.children].flat(Infinity)){const found=find(child,predicate);if(found)return found;}}
-beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];vi.mocked(resetLocalCache).mockReset().mockResolvedValue(undefined);vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
+beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];h.stores=new WeakMap();h.kinds=[];h.captureUpdates=false;h.uiUpdates=[];vi.mocked(resetLocalCache).mockReset().mockResolvedValue(undefined);vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
 it("wipe detaches the old vault before background and a subsequent App unlock uses a new session",async()=>{
  const old={initialize:async()=>{},getSecureJson:async()=>null,deviceId:async()=>"device",wipe:vi.fn(async()=>{}),lock:vi.fn(async()=>{throw Error("STALE_WIPED_VAULT");})};
  const fresh={...old,lock:vi.fn(async()=>{})};h.sessions=[old,fresh];
@@ -298,4 +310,280 @@ it("RESET_ALERT: both wipe stages keep the pending card through background and s
     await pending?.catch(() => undefined);
     vi.unstubAllGlobals();
   }
+});
+
+
+// UNIT/CONTRACT: real App Save/Queue/Reset/background handlers, synthetic storage
+// and session lifetimes only. No generated client, real vault, keys or network.
+function boundaryStoredDraft() {
+  return { id: "unit-existing-draft", type: "FEE_PAYMENT", summary: "Synthetic queued draft", amountPaise: 100,
+    state: "DRAFT_SAVED_LOCALLY", updatedAt: "2026-01-01T00:00:00.000Z", clientMutationId: "unit-existing-mutation",
+    payload: { admissionNo: "UNIT-001", amountPaid: "1.00" }, referenceSnapshotVersion: "unit-reference-1",
+    baseEntityVersion: "unit-student-v1", createdClientAt: "2026-01-01T00:00:00.000Z" };
+}
+async function draftOperationFixture(options: {offline?: boolean; initialRows?: any[]} = {}) {
+  vi.stubGlobal("navigator", { onLine: !options.offline });
+  const events: string[] = [], tasks = new Set<Promise<unknown>>();
+  const own = <T,>(value: T | Promise<T>): Promise<T> => { const task=Promise.resolve(value);tasks.add(task);void task.catch(()=>undefined);return task; };
+  const putEntered=resetGate(),putDone=resetGate(),putSettled=resetGate();
+  const wipeEntered=resetGate(),wipeDone=resetGate(),lockEntered=resetGate(),lockDone=resetGate();
+  const unlockEntered=resetGate(),unlockDone=resetGate();
+  const store: any = { rows: [...(options.initialRows ?? [])], writes: [], writeOwners: [],
+    reference: { schemaVersion: 1, snapshotVersion: "unit-reference-1", hardExpiresAt: "2999-01-01T00:00:00.000Z",
+      students: [{ id:"unit-student",admissionNo:"UNIT-001",entityVersion:"unit-student-v1" }],
+      vendors:[],expenseCategories:[],expenseDepartments:[],miscIncomeItems:[] } };
+  store.put = (draft: any, owner: {open:boolean}) => own((async () => {
+    const value={...draft,payload:{...draft.payload}};store.writes.push(value);store.writeOwners.push(owner);events.push("put:start");putEntered.resolve();
+    try {if(!owner.open)throw Error("UNIT_WRITE_AFTER_SESSION_CLOSE");await putDone.promise;if(!owner.open)throw Error("UNIT_WRITE_AFTER_SESSION_CLOSE");store.rows=[...store.rows.filter((row:any)=>row.id!==value.id),value];events.push("put:committed");}
+    catch(error){events.push("put:rejected");throw error;}
+    finally{putSettled.resolve();}
+  })());
+  const old: any = { open:true,initialize:vi.fn(async()=>{}),getSecureJson:async()=>null,deviceId:async()=>"unit-device",
+    wipe:vi.fn(()=>own((async()=>{events.push("wipe:start");wipeEntered.resolve();await wipeDone.promise;old.open=false;store.rows=[];store.reference=null;events.push("wipe:done");})())),
+    lock:vi.fn(()=>own((async()=>{events.push("lock:start");lockEntered.resolve();await lockDone.promise;old.open=false;events.push("lock:done");})())) };
+  const fresh: any = { open:false,initialize:vi.fn(()=>own((async()=>{events.push("unlock:start");unlockEntered.resolve();await unlockDone.promise;fresh.open=true;events.push("unlock:ready");})())),
+    getSecureJson:async()=>null,deviceId:async()=>"unit-device",wipe:vi.fn(async()=>{}),lock:vi.fn(async()=>{}) };
+  h.stores.set(old,store);h.stores.set(fresh,store);h.sessions=[old,fresh];
+  await render().props.onUnlock("1".repeat(8));
+  const initialForm={...draftFields().form};
+  draftFields().setForm({...initialForm,primaryRef:"UNIT-001",summary:"Synthetic boundary purpose",amount:"1.00"});
+  const editedForm={...draftFields().form};
+  selectAppSection("Security");const reset=resetSection().props.wipe;
+  selectAppSection("Workspace");
+  const save=find(render(),node=>node.type==="button"&&node.props.children==="Save encrypted draft").props.onClick;
+  const queue=()=>find(render(),node=>node.type==="button"&&node.props.children==="Queue").props.onClick();
+  const trackUi=()=>{h.uiUpdates=[];h.captureUpdates=true;};
+  const cleanup=async()=>{
+    h.captureUpdates=false;(document as any).visibilityState="visible";
+    putDone.resolve();wipeDone.resolve();lockDone.resolve();unlockDone.resolve();
+    let count=-1;while(count!==tasks.size){count=tasks.size;await Promise.allSettled([...tasks]);}
+    vi.unstubAllGlobals();
+  };
+  return {old,fresh,store,events,own,initialForm,editedForm,save,reset,queue,trackUi,cleanup,
+    putEntered,putDone,putSettled,wipeEntered,wipeDone,lockEntered,lockDone,unlockEntered,unlockDone};
+}
+function expectDraftBoundaryMasked() {
+  const locked=render();expect(typeof locked.props.onUnlock).toBe("function");
+  expect(find(locked,node=>node.props?.id==="draft-purpose")).toBeUndefined();
+  expect(find(locked,node=>node.props?.className==="draft-row")).toBeUndefined();
+  return locked;
+}
+
+it("Draft operation boundary normal current save commits and publishes the saved draft",async()=>{
+  const f=await draftOperationFixture();
+  try {
+    f.putDone.resolve();await f.own(f.save());
+    expect(f.store.writes).toHaveLength(1);expect(f.store.writeOwners).toEqual([f.old]);expect(f.store.rows).toHaveLength(1);
+    expect(f.store.rows[0]).toMatchObject({summary:"Synthetic boundary purpose",amountPaise:100,state:"DRAFT_SAVED_LOCALLY",referenceSnapshotVersion:"unit-reference-1",payload:{admissionNo:"UNIT-001",amountPaid:"1.00"}});
+    expect(find(render(),node=>node.props?.id==="native-app-notice").props.children[0]).toBe("Draft saved locally. It is not a receipt or server-posted transaction.");
+    expect(draftFields().form).toMatchObject({summary:"",amount:""});
+    expect(find(render(),node=>node.type==="span"&&node.props.children==="1 items")).toBeDefined();
+    expect(f.old.wipe).not.toHaveBeenCalled();expect(f.old.lock).not.toHaveBeenCalled();
+  }finally{await f.cleanup();}
+});
+
+it("Draft operation boundary reset drains its old write and rejects repeated stale callbacks",async()=>{
+  const f=await draftOperationFixture();
+  try {
+    const saving=f.own(f.save());await f.putEntered.promise;
+    vi.mocked(resetLocalCache).mockImplementationOnce(async()=>{f.events.push("cache:done");});
+    const resetting=f.own(f.reset("ERASE LOCAL DRAFTS"));const locked=expectDraftBoundaryMasked();f.trackUi();
+    const unlocking=f.own(locked.props.onUnlock("2".repeat(8)));
+    const repeatedSave=f.own(f.save()),repeatedReset=f.own(f.reset("ERASE LOCAL DRAFTS"));
+    // One check-phase turn drains currently runnable microtasks, without a
+    // delay, retry or product deadline. The storage gate remains unresolved.
+    await nextDraftTurn();
+    expect(f.store.writes).toHaveLength(1);expect(f.old.wipe).not.toHaveBeenCalled();
+    expect(vi.mocked(resetLocalCache)).not.toHaveBeenCalled();expect(f.fresh.initialize).not.toHaveBeenCalled();expect(h.sessions).toHaveLength(1);
+    f.putDone.resolve();await saving;await f.wipeEntered.promise;
+    expect(h.uiUpdates).toEqual([]);expect(f.store.writeOwners).toEqual([f.old]);expect(f.old.wipe).toHaveBeenCalledOnce();expect(f.store.rows).toHaveLength(1);
+    h.captureUpdates=false;f.wipeDone.resolve();await resetting;await f.unlockEntered.promise;
+    expect(f.events.indexOf("put:committed")).toBeLessThan(f.events.indexOf("wipe:start"));
+    expect(f.events.indexOf("wipe:done")).toBeLessThan(f.events.indexOf("cache:done"));
+    expect(f.events.indexOf("cache:done")).toBeLessThan(f.events.indexOf("unlock:start"));
+    f.unlockDone.resolve();await Promise.all([unlocking,repeatedSave,repeatedReset]);
+    expect(f.store.rows).toEqual([]);expect(draftFields().form).toEqual(f.initialForm);expect(namedDraftNotices(render())).toEqual([]);
+    const rowsBefore=[...f.store.rows];const formBefore={...draftFields().form};f.trackUi();
+    await Promise.all([f.own(f.save()),f.own(f.reset("ERASE LOCAL DRAFTS"))]);
+    expect(render().props.className).toBe("app-frame");expect(draftFields().form).toEqual(formBefore);expect(f.store.rows).toEqual(rowsBefore);
+    expect(h.uiUpdates).toEqual([]);expect(f.store.writes).toHaveLength(1);expect(f.old.wipe).toHaveBeenCalledOnce();
+    expect(f.fresh.wipe).not.toHaveBeenCalled();expect(f.old.lock).not.toHaveBeenCalled();expect(vi.mocked(resetLocalCache)).toHaveBeenCalledOnce();
+  }finally{await f.cleanup();}
+});
+
+it("Draft operation boundary background lock waits for a save before replacement unlock",async()=>{
+  const f=await draftOperationFixture();
+  try {
+    const saving=f.own(f.save());await f.putEntered.promise;const formAtBoundary={...draftFields().form};
+    (document as any).visibilityState="hidden";h.visibility();const locked=expectDraftBoundaryMasked();f.trackUi();
+    (document as any).visibilityState="visible";const unlocking=f.own(locked.props.onUnlock("2".repeat(8)));
+    await nextDraftTurn();
+    expect(f.old.lock).not.toHaveBeenCalled();expect(f.fresh.initialize).not.toHaveBeenCalled();expect(h.sessions).toHaveLength(1);
+    f.putDone.resolve();await saving;await f.lockEntered.promise;expect(h.uiUpdates).toEqual([]);
+    expect(f.store.rows).toHaveLength(1);expect(f.store.writeOwners).toEqual([f.old]);expect(f.fresh.initialize).not.toHaveBeenCalled();
+    expect(f.events.indexOf("put:committed")).toBeLessThan(f.events.indexOf("lock:start"));
+    h.captureUpdates=false;f.lockDone.resolve();await f.unlockEntered.promise;
+    expect(f.events.indexOf("lock:done")).toBeLessThan(f.events.indexOf("unlock:start"));
+    f.unlockDone.resolve();await unlocking;
+    expect(render().props.className).toBe("app-frame");expect(draftFields().form).toEqual(formAtBoundary);expect(namedDraftNotices(render())).toEqual([]);
+    expect(f.old.lock).toHaveBeenCalledOnce();expect(f.old.wipe).not.toHaveBeenCalled();expect(f.store.writes).toHaveLength(1);
+  }finally{await f.cleanup();}
+});
+
+it("Draft operation boundary late write error stays hidden and lock rejection retains its identity",async()=>{
+  const f=await draftOperationFixture();
+  try {
+    const writeFailure=Error("UNIT_PRIVATE_DRAFT_WRITE_FAILURE"),lockFailure=Error("UNIT_LOCK_BARRIER_FAILURE");
+    const saving=f.own(f.save());await f.putEntered.promise;
+    (document as any).visibilityState="hidden";h.visibility();const locked=expectDraftBoundaryMasked();f.trackUi();
+    (document as any).visibilityState="visible";const unlocking=f.own(locked.props.onUnlock("2".repeat(8)));
+    await nextDraftTurn();
+    expect(f.old.lock).not.toHaveBeenCalled();expect(f.fresh.initialize).not.toHaveBeenCalled();
+    f.putDone.reject(writeFailure);await saving;await f.lockEntered.promise;
+    expect(h.uiUpdates).toEqual([]);expect(f.store.writeOwners).toEqual([f.old]);expect(f.store.rows).toEqual([]);expect(f.events).toContain("put:rejected");
+    f.lockDone.reject(lockFailure);await expect(unlocking).rejects.toBe(lockFailure);
+    await expect(render().props.onUnlock("3".repeat(8))).rejects.toBe(lockFailure);
+    expect(f.fresh.initialize).not.toHaveBeenCalled();expect(h.sessions).toHaveLength(1);expectDraftBoundaryMasked();
+    expect(h.uiUpdates.some(update=>update.value===writeFailure.message)).toBe(false);
+    expect(f.old.lock).toHaveBeenCalledOnce();expect(f.old.wipe).not.toHaveBeenCalled();
+  }finally{await f.cleanup();}
+});
+
+it("Draft operation boundary offline queue state write drains before background lock",async()=>{
+  const f=await draftOperationFixture({offline:true,initialRows:[boundaryStoredDraft()]});
+  try {
+    const queuing=f.own(f.queue());await f.putEntered.promise;
+    expect(f.store.writes[0].state).toBe("SERVER_UNAVAILABLE");const formAtBoundary={...draftFields().form};
+    (document as any).visibilityState="hidden";h.visibility();const locked=expectDraftBoundaryMasked();f.trackUi();
+    (document as any).visibilityState="visible";const unlocking=f.own(locked.props.onUnlock("2".repeat(8)));
+    await nextDraftTurn();
+    expect(f.old.lock).not.toHaveBeenCalled();expect(f.fresh.initialize).not.toHaveBeenCalled();
+    f.putDone.resolve();await queuing;await f.lockEntered.promise;
+    expect(h.uiUpdates).toEqual([]);expect(f.store.writeOwners).toEqual([f.old]);expect(f.store.rows[0].state).toBe("SERVER_UNAVAILABLE");
+    expect(f.events.indexOf("put:committed")).toBeLessThan(f.events.indexOf("lock:start"));
+    h.captureUpdates=false;f.lockDone.resolve();await f.unlockEntered.promise;f.unlockDone.resolve();await unlocking;
+    expect(render().props.className).toBe("app-frame");expect(namedDraftNotices(render())).toEqual([]);
+    expect(draftFields().form).toEqual(formAtBoundary);expect(f.old.lock).toHaveBeenCalledOnce();expect(f.old.wipe).not.toHaveBeenCalled();
+    expect(f.store.writes).toHaveLength(1);
+  }finally{await f.cleanup();}
+});
+
+// In-memory sync boundaries. App and ReferenceRefresh run normally. The session,
+// network, vault, outbox and accepted-result stores are isolated doubles.
+it.each(["during refresh", "before dispatch", "after dispatch"] as const)("Draft operation boundary locks %s without losing the sync outcome", async phase => {
+  const entered = resetGate(), finish = resetGate(), locked = resetGate();
+  const events: string[] = [];
+  const publicDeviceId = crypto.randomUUID(), sessionId = crypto.randomUUID();
+  const pack = {
+    schemaVersion: 1, mode: "FULL", truncated: false, snapshotVersion: "unit-v1", cursor: "unit-cursor",
+    generatedAt: new Date().toISOString(), softStaleAt: new Date(Date.now() + 3600000).toISOString(),
+    hardExpiresAt: new Date(Date.now() + 7200000).toISOString(),
+    students: [], feeStructures: [], vendors: [], expenseCategories: [], expenseDepartments: [], miscIncomeItems: []
+  };
+  const requestHash = await referenceHash("unit request");
+  const observation = {
+    version: 1, responseId: crypto.randomUUID(), userId: "unit-user", deviceId: "unit-device",
+    publicDeviceId, sessionId, requestHash, studentCount: 0, snapshotHash: await referenceHash(pack.snapshotVersion),
+    contentHash: await referenceHash(referenceJson(pack)), populationHash: await referenceHash("[]")
+  };
+  const sync = vi.fn(async () => {
+    events.push("issued"); entered.resolve(); await finish.promise;
+    return { status: 200, body: JSON.stringify({ results: [{ outcome: "ACCEPTED" }] }) };
+  });
+  const auth = {
+    tokens: { sessionId },
+    request: async (kind: string) => {
+      if (kind === "CONTEXT" && phase === "during refresh") {
+        events.push("refresh"); entered.resolve(); await finish.promise;
+      }
+      if (kind === "CONTEXT") return { status: 200, body: JSON.stringify({
+        nativeApiVersion: 1, serverVersion: "0.1.0", minimumSupportedAppVersion: "0.1.0",
+        featureAvailability: { crossPlatformApps: true, offlineSync: true }, currentSyncSchemaVersion: 1,
+        minimumSupportedSyncSchema: 1, user: { id: observation.userId }, device: { id: observation.deviceId, publicDeviceId }
+      }) };
+      if (kind === "REFERENCE_PACK") return { status: 200, body: JSON.stringify({ ...pack, observation }), requestHash };
+      if (kind !== "SYNC") throw Error("UNEXPECTED_UNIT_REQUEST");
+      return sync();
+    }
+  };
+  const row = {
+    id: "unit-draft", clientMutationId: "unit-mutation", type: "FEE_PAYMENT", summary: "Synthetic item",
+    amountPaise: 123, createdClientAt: pack.generatedAt, updatedAt: pack.generatedAt, state: "DRAFT_SAVED_LOCALLY",
+    referenceSnapshotVersion: pack.snapshotVersion, payload: { amount: "1.23" }, baseEntityVersion: null
+  };
+  let committed: StoredReference | null = null;
+  const storage = {
+    drafts: {
+      list: async () => [row],
+      put: async (item: { state: string }) => {
+        events.push(item.state);
+        if (item.state === "SYNCING" && phase === "before dispatch") { entered.resolve(); await finish.promise; }
+      }
+    },
+    references: { current: async () => null },
+    referenceCommit: {
+      read: async () => committed,
+      commit: async (value: StoredReference, current: () => void) => { current(); committed = value; }
+    },
+    outbox: { put: async () => { events.push("queued"); }, remove: async () => { events.push("removed"); } },
+    acceptedResults: { put: async () => { events.push("recorded"); } }
+  };
+  let operation: Promise<void> | undefined;
+  let cleanup: (() => void) | undefined;
+  try {
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const session = {
+      auth, storage, initialize: async () => {}, getSecureJson: async () => ({ sessionId, publicDeviceId }),
+      deviceId: async () => publicDeviceId, lock: async () => { events.push("locked"); locked.resolve(); }
+    };
+    h.sessions = [session];
+    const login = render();
+    cleanup = h.effects[0]();
+    await login.props.onUnlock("1".repeat(8));
+    operation = find(render(), n => n.type === "button" && n.props.children === "Queue").props.onClick() as Promise<void>;
+    await Promise.race([entered.promise, operation.then(() => { throw Error("UNIT_SYNC_BOUNDARY_NOT_REACHED"); })]);
+    (document as any).visibilityState = "hidden";
+    h.visibility();
+    expect(typeof render().props.onUnlock).toBe("function");
+    await nextDraftTurn();
+    expect(events).not.toContain("locked");
+    finish.resolve();
+    await Promise.all([operation, locked.promise]);
+    expect(sync).toHaveBeenCalledTimes(phase === "after dispatch" ? 1 : 0);
+    expect(events).toEqual({
+      "during refresh": ["QUEUED", "refresh", "locked"],
+      "before dispatch": ["QUEUED", "queued", "SYNCING", "QUEUED", "locked"],
+      "after dispatch": ["QUEUED", "queued", "SYNCING", "issued", "SYNCED", "recorded", "removed", "locked"]
+    }[phase]);
+  } finally {
+    finish.resolve(); await operation?.catch(() => undefined);
+    cleanup?.(); vi.unstubAllGlobals();
+  }
+});
+
+it.each([false, true])("Device support placement preserves the action order with remoteConfigured=%s", async remoteConfigured => {
+  const f = await draftOperationFixture();
+  try {
+    selectAppSection("Security");
+    const section = resetSection();
+    const diagnosticExport = vi.fn();
+    const panel = section.type({ ...section.props, remoteConfigured, diagnosticExport });
+    const children = panel.props.children.flat(Infinity).filter(Boolean);
+    const buttons = children.filter((child: any) => child.type === "button");
+    expect(buttons.map((button: any) => button.props.children)).toEqual([
+      remoteConfigured ? "Connect through system browser" : "No remote server configured",
+      "Refresh encrypted reference data", "Prepare redacted diagnostics", "Reset app data"
+    ]);
+    expect(buttons.slice(0, 2).map((button: any) => button.props.disabled)).toEqual([!remoteConfigured, !remoteConfigured]);
+    expect(buttons[2].props.disabled).toBeFalsy();
+    const details = children.filter((child: any) => child.props?.className === "security-list");
+    expect(details).toHaveLength(1);
+    expect(details[0].props.children).toHaveLength(4);
+    expect(children.indexOf(details[0]) < children.indexOf(buttons[0])).toBe(remoteConfigured);
+    expect(children.indexOf(details[0]) > children.indexOf(buttons[2])).toBe(!remoteConfigured);
+    expect(children.indexOf(details[0])).toBeLessThan(children.indexOf(buttons[3]));
+    expect(find(panel, node => node.type === "textarea" || node.props?.id === "reset-confirmation")).toBeUndefined();
+    expect(diagnosticExport).not.toHaveBeenCalled();
+    expect(f.old.wipe).not.toHaveBeenCalled();
+  } finally { await f.cleanup(); }
 });

@@ -77,6 +77,29 @@ export function App() {
     return () => { lifetime.abort(); dispose?.(); window.clearTimeout(inactivityTimer); for (const event of ["pointerdown", "keydown"] as const) window.removeEventListener(event, resetInactivity); };
   }, [vault]);
 
+  // Mask first, then settle writes against their original vault before lock or reset.
+  const activeVault = useRef<VaultSession | null>(null);
+  const draftOperations = useRef(new Set<Promise<void>>());
+  function ownsDraftSession() { return activeVault.current === vault; }
+
+  async function runDraftOperation(operation: () => Promise<void>) {
+    if (!ownsDraftSession()) return;
+    const pending = operation();
+    draftOperations.current.add(pending);
+    try {
+      await pending;
+    } catch {
+      if (ownsDraftSession()) setNotice("The draft operation could not finish. Check the sync queue before trying again.");
+    } finally {
+      draftOperations.current.delete(pending);
+    }
+  }
+
+  async function drainDraftOperations() {
+    // No new draft handler can enter after the current vault has been detached.
+    await Promise.allSettled(draftOperations.current);
+  }
+
   async function saveDraft() {
     observeDraftSave("DRAFT_SAVE_ENTERED");
     let observedStage: DraftSaveStage = "VALIDATION";
@@ -93,6 +116,7 @@ export function App() {
         if (!adapter) { observedStage = "VAULT_UNAVAILABLE"; throw new Error("Unlock the encrypted app workspace first."); }
         observedStage = "STORAGE";
         await adapter.drafts.put(draft);
+        if (!ownsDraftSession()) return;
       }
       observedStage = "COMPLETION";
       setDrafts((current) => [draft, ...current]);
@@ -101,11 +125,9 @@ export function App() {
       observeDraftSave("DRAFT_SAVE_LOCAL_SAVED");
     } catch (error) {
       observeDraftSave(draftSaveFailure(observedStage, error));
-      setNotice(error instanceof Error ? error.message : "Draft could not be saved.");
+      if (ownsDraftSession()) setNotice(error instanceof Error ? error.message : "Draft could not be saved.");
     }
   }
-
-  const activeVault=useRef<VaultSession|null>(null);
 
   async function unlock(pin: string) {
     if (!isNativeRuntime()) { setLocked(false); return; }
@@ -137,7 +159,8 @@ export function App() {
     setCompatibility("UNKNOWN");
     // Mask synchronously; failed persistence must never keep private UI open.
     // A failed lock remains a rejected barrier: a PIN cannot race the unload.
-    const pendingLock = Promise.all([refreshController.current.drain(), invalidateNativeCredentialWork(current)]).then(() => current.lock()); lockPending.current = pendingLock;
+    const pendingLock = Promise.all([refreshController.current.drain(), invalidateNativeCredentialWork(current)])
+      .then(drainDraftOperations).then(() => current.lock()); lockPending.current = pendingLock;
     await pendingLock; lockPending.current = null;
     await recordDiagnostic("VAULT_LOCKED").catch(() => undefined);
   }
@@ -150,7 +173,7 @@ export function App() {
     const current = drafts.find((draft) => draft.id === id);
     if (!current) return;
     const next = { ...current, state, updatedAt: new Date().toISOString() };
-    setDrafts((rows) => rows.map((draft) => draft.id === id ? next : draft));
+    if (ownsDraftSession()) setDrafts((rows) => rows.map((draft) => draft.id === id ? next : draft));
     await adapter?.drafts.put(next);
   }
 
@@ -194,18 +217,33 @@ export function App() {
   async function stageSync(id: string) {
     if (!online || !profile.remoteConfigured) {
       await persistState(id, "SERVER_UNAVAILABLE");
-      setNotice("Sync is unavailable. Your encrypted draft remains local and unchanged.");
+      if (ownsDraftSession()) setNotice("Sync is unavailable. Your encrypted draft remains local and unchanged.");
       return;
     }
     if (!vault || !adapter) { setNotice("Unlock the encrypted workspace before checking server sync."); return; }
     const draft = drafts.find((item) => item.id === id);
-    if (!draft || !draft.referenceSnapshotVersion || !Object.keys(draft.payload).length) { await persistState(id, "NEEDS_REVIEW"); setNotice("This preview or legacy draft needs review before server sync."); return; }
+    if (!draft || !draft.referenceSnapshotVersion || !Object.keys(draft.payload).length) { await persistState(id, "NEEDS_REVIEW"); if (ownsDraftSession()) setNotice("This preview or legacy draft needs review before server sync."); return; }
     try {
       await persistState(id, "QUEUED");
-      const { activeTokens } = await refreshReferenceData(undefined, "SYNC");
+      if (!ownsDraftSession()) return;
+      const refreshed = await refreshReferenceData(undefined, "SYNC").catch(error => {
+        // A lock or reset cancels the reference read, not the queued mutation.
+        if (!ownsDraftSession() && error instanceof Error && error.message === "REFERENCE_REFRESH_CANCELLED") return null;
+        throw error;
+      });
+      if (!refreshed || !ownsDraftSession()) return;
+      const { activeTokens } = refreshed;
       const mutation: OfflineMutationEnvelope = { clientMutationId: draft.clientMutationId, localDraftId: draft.id, operationType: draft.type, payload: draft.payload, payloadHash: await sha256Hex(stableJson(draft.payload)), createdClientAt: draft.createdClientAt, referenceSnapshotVersion: draft.referenceSnapshotVersion, baseEntityVersion: draft.baseEntityVersion };
+      if (!ownsDraftSession()) return;
       await adapter.outbox.put(mutation);
+      if (!ownsDraftSession()) return;
       await persistState(id, "SYNCING");
+      if (!ownsDraftSession()) {
+        // The request has not been issued. Keep the outbox entry available after unlock.
+        await persistState(id, "QUEUED");
+        return;
+      }
+      // An issued request must finish recording its outcome before the vault is released.
       const response = await nativeSessionRequest(vault, activeTokens, "SYNC", { schemaVersion: 1, mutations: [mutation] });
       const payload = JSON.parse(response.body) as { code?: string; results?: Array<{ outcome: string; code?: string; result?: Record<string, unknown> }> };
       if (response.status !== 200 || !payload.results?.length) {
@@ -217,13 +255,13 @@ export function App() {
       await recordDiagnostic(diagnosticEventForState(state)).catch(() => undefined);
       if (state === "SYNCED") await adapter.acceptedResults.put({ clientMutationId: mutation.clientMutationId, acceptedAt: new Date().toISOString(), safeResult: result.result ?? null });
       if (state !== "SERVER_UNAVAILABLE") await adapter.outbox.remove(mutation.clientMutationId);
-      setNotice(state === "SYNCED" ? "The server accepted this draft. Open the governed online ERP for the official receipt or record." : syncGuidance(state));
+      if (ownsDraftSession()) setNotice(state === "SYNCED" ? "The server accepted this draft. Open the governed online ERP for the official receipt or record." : syncGuidance(state));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Server sync failed; the encrypted draft remains local.";
       const state = stateForSyncError(message);
       await persistState(id, state);
       await recordDiagnostic(diagnosticEventForState(state)).catch(() => undefined);
-      setNotice(message);
+      if (ownsDraftSession()) setNotice(message);
     }
   }
 
@@ -239,6 +277,7 @@ export function App() {
   }
 
   async function wipeLocalData(confirmation: string) {
+    if (!ownsDraftSession() || lockPending.current) return;
     if (!vault || confirmation !== "ERASE LOCAL DRAFTS") throw new Error("Type the exact confirmation phrase.");
     // Keep the PIN form unavailable until the entire reset succeeds.
     setResetState("ERASING");
@@ -248,6 +287,7 @@ export function App() {
     setVault(null); setTokens(null); setReferencePack(null); setDrafts([]); setLocked(true); setNotice("");
     const pending = (async () => {
       await Promise.all([refreshController.current.drain(), invalidateNativeCredentialWork(vault)]);
+      await drainDraftOperations();
       if (tokens) await nativeSessionRequest(vault, tokens, "LOGOUT").catch(() => undefined);
       await vault.wipe(); await resetLocalCache(confirmation);
       setForm(freshDraftForm());
@@ -316,12 +356,12 @@ export function App() {
                 <span id={bySave ? "native-app-notice" : undefined} role="status" aria-atomic="true">{bySave ? notice : ""}</span>
                 {bySave && dismiss}
               </div>
-              <button className="primary" onClick={saveDraft}>Save encrypted draft</button>
+              <button className="primary" onClick={() => runDraftOperation(saveDraft)}>Save encrypted draft</button>
             </article>
 
             <article className="panel queue-panel">
               <div className="panel-title"><div><p className="eyebrow">SYNC QUEUE</p><h2>Recent drafts</h2></div><span>{`${drafts.length} items`}</span></div>
-              <div className="draft-list">{drafts.map((draft) => <div className="draft-row" key={draft.id}><span className={`state-dot ${draft.state.toLowerCase()}`} /><div className="draft-copy"><strong>{draft.summary}</strong><span>{draft.type.replaceAll("_", " ")} · {syncGuidance(draft.state)}</span></div><div className="draft-amount"><strong>{formatCurrency(draft.amountPaise)}</strong><button onClick={() => void stageSync(draft.id)} disabled={draft.state === "SYNCED" || draft.state === "SYNCING"}>{draft.state === "DRAFT_SAVED_LOCALLY" ? "Queue" : draft.state.replaceAll("_", " ")}</button></div></div>)}</div>
+              <div className="draft-list">{drafts.map((draft) => <div className="draft-row" key={draft.id}><span className={`state-dot ${draft.state.toLowerCase()}`} /><div className="draft-copy"><strong>{draft.summary}</strong><span>{draft.type.replaceAll("_", " ")} · {syncGuidance(draft.state)}</span></div><div className="draft-amount"><strong>{formatCurrency(draft.amountPaise)}</strong><button onClick={() => runDraftOperation(() => stageSync(draft.id))} disabled={draft.state === "SYNCED" || draft.state === "SYNCING"}>{draft.state === "DRAFT_SAVED_LOCALLY" ? "Queue" : draft.state.replaceAll("_", " ")}</button></div></div>)}</div>
             </article>
           </section>
         </> : <InfoSection active={active} remoteConfigured={profile.remoteConfigured} referenceReady={Boolean(referencePack)} appVersion={profile.appVersion} compatibility={compatibility} openOnline={() => openOnlineErp().catch((error) => setNotice(error instanceof Error ? error.message : "Online ERP unavailable."))} connect={() => vault ? connectNative().catch((error) => { void recordDiagnostic("AUTHORIZATION_FAILED"); setNotice(error instanceof Error ? error.message : "Authorization could not start."); }) : setNotice("Unlock the app before connecting to the server.")} refresh={() => refreshReferenceData().catch((error) => { if (error?.message === "REFERENCE_REFRESH_CANCELLED") return; void recordDiagnostic("REFERENCE_REFRESH_FAILED"); setNotice(error instanceof Error ? error.message : "Reference data refresh failed."); })} wipe={(confirmation) => wipeLocalData(confirmation).catch(() => setNotice("Local reset did not finish. Check the confirmation phrase or contact the owner."))} diagnosticExport={exportDiagnostics} />}
@@ -397,7 +437,9 @@ function sectionTitle(section: string) { return section === "activity" ? "Sync a
 function InfoSection({ active, openOnline, connect, refresh, wipe, diagnosticExport, remoteConfigured, referenceReady, appVersion, compatibility }: { active: string; openOnline: () => void; connect: () => void; refresh: () => void; wipe: (confirmation: string) => void; diagnosticExport: typeof exportDiagnostics; remoteConfigured: boolean; referenceReady: boolean; appVersion: string; compatibility: string }) {
   const [resetArmed, setResetArmed] = useState(false); const [confirmation, setConfirmation] = useState(""); const [diagnostics, setDiagnostics] = useState("");
   if (active === "activity") return <section className="panel info-panel"><FileClock /><p className="eyebrow">PRIVACY-SAFE HISTORY</p><h2>Every transition is explicit</h2><p>Accepted, duplicate, conflict, rejected and retry-later outcomes are kept separately. A conflict never overwrites server data automatically.</p><button className="secondary" onClick={openOnline}>Open governed online ERP</button></section>;
-  return <section className="panel info-panel"><ShieldCheck /><p className="eyebrow">DEVICE SECURITY</p><h2>The server still decides</h2><p>App unlock protects local encrypted data. Server access additionally requires an active user, current role assignment, approved device, current authorization versions and both release flags.</p><div className="security-list"><span><CheckCircle2 />App {appVersion} · compatibility {compatibility.replaceAll("_", " ")}</span><span><CheckCircle2 />No password stored in this app</span><span><CheckCircle2 />Rotating, revocable native session</span><span><CheckCircle2 />Background, inactivity and failed-attempt lock</span></div><button className="primary" disabled={!remoteConfigured} onClick={connect}>{remoteConfigured ? "Connect through system browser" : "No remote server configured"}</button><button className="secondary" disabled={!remoteConfigured} onClick={refresh} style={{ marginTop: 12 }}>{referenceReady ? "Refresh encrypted reference data" : "Download encrypted reference data"}</button><button className="secondary" style={{ marginTop: 12 }} onClick={() => void diagnosticExport().then((report) => setDiagnostics(JSON.stringify(report, null, 2)))}>Prepare redacted diagnostics</button>{diagnostics ? <label htmlFor="native-redacted-diagnostics">Opt-in diagnostic report (contains no draft payload)<textarea id="native-redacted-diagnostics" readOnly rows={8} value={diagnostics} /></label> : null}{resetArmed ? <div className="reset-boundary"><p>This permanently erases encrypted local drafts, outbox, cached references, device key and session material. Unsynced drafts cannot be recovered.</p><label htmlFor="reset-confirmation">Type ERASE LOCAL DRAFTS<input id="reset-confirmation" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="danger" disabled={confirmation !== "ERASE LOCAL DRAFTS"} onClick={() => wipe(confirmation)}>Erase this app's local data</button><button className="secondary" onClick={() => { setResetArmed(false); setConfirmation(""); }}>Cancel</button></div> : <button className="danger" style={{ marginTop: 12 }} onClick={() => setResetArmed(true)}>Reset app data</button>}</section>;
+  // Keep the local support action above the device details when network tools are disabled.
+  const deviceDetails = <div className="security-list"><span><CheckCircle2 />App {appVersion} · compatibility {compatibility.replaceAll("_", " ")}</span><span><CheckCircle2 />No password stored in this app</span><span><CheckCircle2 />Rotating, revocable native session</span><span><CheckCircle2 />Background, inactivity and failed-attempt lock</span></div>;
+  return <section className="panel info-panel"><ShieldCheck /><p className="eyebrow">DEVICE SECURITY</p><h2>The server still decides</h2><p>App unlock protects local encrypted data. Server access additionally requires an active user, current role assignment, approved device, current authorization versions and both release flags.</p>{remoteConfigured && deviceDetails}<button className="primary" disabled={!remoteConfigured} onClick={connect}>{remoteConfigured ? "Connect through system browser" : "No remote server configured"}</button><button className="secondary" disabled={!remoteConfigured} onClick={refresh} style={{ marginTop: 12 }}>{referenceReady ? "Refresh encrypted reference data" : "Download encrypted reference data"}</button><button className="secondary" style={{ marginTop: 12 }} onClick={() => void diagnosticExport().then((report) => setDiagnostics(JSON.stringify(report, null, 2)))}>Prepare redacted diagnostics</button>{diagnostics ? <label htmlFor="native-redacted-diagnostics">Opt-in diagnostic report (contains no draft payload)<textarea id="native-redacted-diagnostics" readOnly rows={8} value={diagnostics} /></label> : null}{!remoteConfigured && deviceDetails}{resetArmed ? <div className="reset-boundary"><p>This permanently erases encrypted local drafts, outbox, cached references, device key and session material. Unsynced drafts cannot be recovered.</p><label htmlFor="reset-confirmation">Type ERASE LOCAL DRAFTS<input id="reset-confirmation" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="danger" disabled={confirmation !== "ERASE LOCAL DRAFTS"} onClick={() => wipe(confirmation)}>Erase this app's local data</button><button className="secondary" onClick={() => { setResetArmed(false); setConfirmation(""); }}>Cancel</button></div> : <button className="danger" style={{ marginTop: 12 }} onClick={() => setResetArmed(true)}>Reset app data</button>}</section>;
 }
 
 export function LockScreen({ onUnlock, profile, lockFailure = false, resetPending = false, resetFailed = false }: {
