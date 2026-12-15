@@ -314,7 +314,9 @@ function appleControllerSummary(kind:"phone"|"tablet",exit:number):any {
  return {platform:"IOS",targetKind:kind,status:exit===0?"PASS":"FAILED",evidenceRetention:"LOCAL_PRIVATE",identity:{source:"a".repeat(40),tree:"b".repeat(40),packageHash:"c".repeat(64),run:1234,attempt:1},authenticated:false,physical:false,buildProcess:appleControllerProcess(),cleanup:"VERIFIED",cleanupFailure:{status:"VERIFIED",initialState:"Booted",shutdownCommand:"PASS",shutdownState:"Shutdown",deleteCommand:"PASS",finalState:"ABSENT",cause:null,shutdownProcess:appleControllerProcess(),deleteProcess:appleControllerProcess(),lastProcess:{stage:"ios-cleanup-readback",process:appleControllerProcess(),cause:null}},failure:exit===0?null:{operation:"ios-real-ui-journey",cause:"IOS_XCODE_STAGE_FAILED",process:appleControllerProcess(1),childFailure:{stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"}},observedChildFailure:exit===0?null:{stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"}};
 }
 function appleControllerRun(phone:number,tablet:number,variant="ordinary") {
- const bash=process.platform==="win32"?"C:\\Program Files\\Git\\bin\\bash.exe":"/bin/bash";expect(existsSync(bash)).toBe(true);
+ // Run the installed Bash directly so the deadline and termination target the shell,
+ // without Git for Windows' extra launcher process. No alternate shell or retry.
+ const bash=process.platform==="win32"?"C:\\Program Files\\Git\\usr\\bin\\bash.exe":"/bin/bash";expect(existsSync(bash)).toBe(true);
  const workflow=readFileSync(".github/workflows/cross-platform-apps.yml","utf8");
  const extracted=workflow.match(/^          native_status=0\r?\n[\s\S]*?^          exit "\$native_status"/m)?.[0];expect(extracted).toBeTruthy();const loop=extracted!.replace(/^ {10}/gm,"");
  const target=path.join(root,`apple-loop-${phone}-${tablet}-${variant}`);mkdirSync(path.join(target,"tmp/platform-review"),{recursive:true});
@@ -351,8 +353,12 @@ function appleControllerRun(phone:number,tablet:number,variant="ordinary") {
  if(variant==="oversized")phoneText=secret+"x".repeat(131073)+"\n";
  if(variant==="duplicate")phoneText=phoneText.replace('"cleanup":"VERIFIED"','"cleanup":"VERIFIED","cleanup":"VERIFIED"');
  if(variant==="extra-json")phoneText+=JSON.stringify({privateCanary:secret})+"\n";
- writeFileSync(path.join(target,"phone.fixture"),phoneText);writeFileSync(path.join(target,"tablet.fixture"),JSON.stringify(appleControllerSummary("tablet",tablet))+"\n");
- const fake=`set -euo pipefail\nprintf '%s\\n' 'NATIVE_TEST_CONTROLLER:SHELL_ENTER' >&2\ntrap 'printf "%s\\n" "NATIVE_TEST_CONTROLLER:LOOP_EXIT" >&2' EXIT\nAPP_PATH=source-only.app\nAPP_SHA=${"c".repeat(64)}\nSOURCE_SHA=${"a".repeat(40)}\nSOURCE_TREE=${"b".repeat(40)}\nGITHUB_RUN_ID=1234\nGITHUB_RUN_ATTEMPT=1\nRUNNER_TEMP=source-only\nnode() {\n if [[ "$1" == "--input-type=module" ]]; then command ${appleControllerShellQuote(process.execPath.replaceAll("\\","/"))} "$@"; return; fi\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n if [[ "$kind" == "phone" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:PHONE' >&2; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:TABLET' >&2; fi\n printf '%s\\n' "$kind" >> attempts\n if [[ "$kind" == "phone" ]]; then cat phone.fixture; ${variant==="missing"?'rm -f tmp/platform-review/native-1b-ios-phone-summary.json; ':""}return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then cat tablet.fixture; return ${tablet}; fi\n return 99\n}\n`;
+ // The stub emits only fixed synthetic bytes with Bash's printf. Keep the real
+ // Node admission heredoc intact and avoid launching a separate cat per profile.
+ const tabletText=JSON.stringify(appleControllerSummary("tablet",tablet))+"\n";
+ const remove=process.platform==="win32"?"/usr/bin/rm":"rm";
+ const missing=variant==="missing"?`${remove} -f tmp/platform-review/native-1b-ios-phone-summary.json || return 99; `:"";
+ const fake=`set -euo pipefail\nprintf '%s\\n' 'NATIVE_TEST_CONTROLLER:SHELL_ENTER' >&2\ntrap 'printf "%s\\n" "NATIVE_TEST_CONTROLLER:LOOP_EXIT" >&2' EXIT\nAPP_PATH=source-only.app\nAPP_SHA=${"c".repeat(64)}\nSOURCE_SHA=${"a".repeat(40)}\nSOURCE_TREE=${"b".repeat(40)}\nGITHUB_RUN_ID=1234\nGITHUB_RUN_ATTEMPT=1\nRUNNER_TEMP=source-only\nnode() {\n if [[ "$1" == "--input-type=module" ]]; then command ${appleControllerShellQuote(process.execPath.replaceAll("\\","/"))} "$@"; return; fi\n local kind=unknown\n while (( $# )); do\n  if [[ "$1" == "--target-kind" ]]; then kind="$2"; break; fi\n  shift\n done\n if [[ "$kind" == "phone" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:PHONE' >&2; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s\\n' 'NATIVE_TEST_CONTROLLER:TABLET' >&2; fi\n printf '%s\\n' "$kind" >> attempts\n if [[ "$kind" == "phone" ]]; then printf '%s' ${appleControllerShellQuote(phoneText)} || return 99; ${missing}return ${phone}; fi\n if [[ "$kind" == "tablet" ]]; then printf '%s' ${appleControllerShellQuote(tabletText)} || return 99; return ${tablet}; fi\n return 99\n}\n`;
  // Preserve the heredoc bytes: Windows -c argument transport changes this script.
  writeFileSync(path.join(target,"controller.sh"),fake+loop,"utf8");
  const started=performance.now();const result=spawnSync(bash,["--noprofile","--norc","controller.sh"],{cwd:target,encoding:"utf8",timeout:5000,windowsHide:true});
@@ -360,12 +366,16 @@ function appleControllerRun(phone:number,tablet:number,variant="ordinary") {
  // A pre-entry spawn failure must reach the existing finite assertion diagnostic;
  // reading an absent journal here would replace it with an unrelated ENOENT.
  const diagnostic=JSON.stringify({...appleControllerDiagnostic(result,Math.round(performance.now()-started)),attemptsFilePresent});
- return {target,result,diagnostic,attempts:attemptsFilePresent?readFileSync(attemptsPath,"utf8").trim().split(/\r?\n/):[],phoneSha256:createHash("sha256").update(phoneText).digest("hex")};
+ return {target,result,diagnostic,attempts:attemptsFilePresent?readFileSync(attemptsPath,"utf8").trim().split(/\r?\n/):[],phoneSha256:createHash("sha256").update(phoneText).digest("hex"),tabletSha256:createHash("sha256").update(tabletText).digest("hex")};
 }
 it.each([[0,0,0],[1,0,1],[0,1,1],[1,1,1]])("executes both independent Apple targets and preserves aggregate exit (%i,%i)", (phone,tablet,expected)=>{
  const f=appleControllerRun(phone,tablet);
  expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(expected);expect(f.attempts,f.diagnostic).toEqual(["phone","tablet"]);expect(f.result.stdout).toBe("");
  expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-phone-summary.json"))).toBe(true);expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-tablet-summary.json"))).toBe(true);
+ for(const [kind,digest] of [["phone",f.phoneSha256],["tablet",f.tabletSha256]] as const){
+  const summary=readFileSync(path.join(f.target,`tmp/platform-review/native-1b-ios-${kind}-summary.json`));
+  expect(createHash("sha256").update(summary).digest("hex")).toBe(digest);
+ }
 });
 it("APPLE_ADMISSION: a naturally closed timeout with verified owned cleanup still admits the independent tablet",()=>{
  const f=appleControllerRun(1,0,"closed-timeout");
@@ -379,6 +389,7 @@ it.each(["unreconciled","unclosed","termination","missing","empty","malformed","
  const phone=["failed-exit0","pass-unclosed-build","pass-termination-build","missing-build","failed-cleanup-success-process"].includes(variant)?0:1,f=appleControllerRun(phone,0,variant);
  expect(f.result.error===undefined,f.diagnostic).toBe(true);expect(f.result.status,f.diagnostic).toBe(1);expect(f.attempts,f.diagnostic).toEqual(["phone"]);expect(f.result.stdout).toBe("");expect(f.result.stderr).toContain("IOS_PROFILE_FAMILY_ADMISSION_REFUSED");
  const firstFile=path.join(f.target,"tmp/platform-review/native-1b-ios-phone-summary.json");if(variant!=="missing")expect(createHash("sha256").update(readFileSync(firstFile)).digest("hex")).toBe(f.phoneSha256);
+ else expect(existsSync(firstFile)).toBe(false);
  expect(existsSync(path.join(f.target,"tmp/platform-review/native-1b-ios-tablet-summary.json"))).toBe(false);for(const value of [secret,pin,hostPath])expect(f.result.stderr).not.toContain(value);
 });
 
