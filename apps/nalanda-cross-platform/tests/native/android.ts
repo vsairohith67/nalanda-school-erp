@@ -532,7 +532,11 @@ export class Android {
   }
   async launch() {
     const result = await this.run(["shell", "am", "start", "-W", "-n", `${appId}/.MainActivity`]);
-    assert(!/Error:|Exception/.test(result), "ANDROID_ACTIVITY_LAUNCH_REFUSED");this.queueDiscovery=null;
+    // Android's activity manager can exit zero with a timed-out launch.
+    // A positive result still needs the independent accessibility checks.
+    const statuses = result.split(/[\r\n]/).filter(line => /^[ \t]*Status\b/i.test(line));
+    assert(!/Error:|Exception/.test(result) && statuses.length === 1 && statuses[0] === "Status: ok", "ANDROID_ACTIVITY_LAUNCH_REFUSED");
+    this.queueDiscovery=null;
   }
   async locked() {
     const t = await this.text("Welcome back");

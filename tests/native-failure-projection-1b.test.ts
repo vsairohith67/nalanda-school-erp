@@ -82,6 +82,7 @@ it.each(["RECOVERED_READ","PERSISTENT_READ","RETENTION_FAILED","GROUP_UNRECONCIL
  const xml=(enabled=false)=>`<hierarchy><node package="${appId}" text="Welcome back"/><node package="${appId}" class="android.widget.EditText" password="true" bounds="[0,0][10,10]" text="${pin}"/><node package="${appId}" text="Unlock app" enabled="${enabled}"/></hierarchy>`;
  a.run=async args=>{
   calls.push(args);if(args.includes("KEYCODE_BACK"))postInput=true;
+  if(args[1]==="am"&&args[2]==="start")return "Status: ok";
   if(!args.includes("cat"))return "";
   if(!postInput)return xml();reads++;
   if(condition==="RETENTION_FAILED")throw Error("QA_PROCESS_RETENTION_FAILED");
@@ -1129,6 +1130,7 @@ function coldRestartJourneyFixture(scenario:"E-cold-restart-wrong-pin"|"G-reset-
   if(args[1]==="am"&&args[2]==="start"){
    launches++;afterLaunchCaptures=0;typed="";
    state=scenario.startsWith("E")&&launches===1?"locked":"loading";events.push(`launch:${launches}`);
+   return "Status: ok";
   }
   if(args[1]==="input"&&args[2]==="tap"){
    const point=args.slice(3).join(",");
@@ -1451,6 +1453,48 @@ function appleLightHandoff() {
  return {lines,once,light};
 }
 
+it("Apple target readiness keeps the owned startup and a build-only preparation before live checks",()=>{
+ const {lines,once,light}=appleLightHandoff();
+ const created=once("serial=ownedSimulatorId(created);");
+ const boot=once('await run("ios-boot",');
+ const build=once('await xcode("ios-build-ui-runner",');
+ const digest=once('activeOperation="IOS_COPIED_PACKAGE_DIGEST";');
+ expect(lines.slice(created+1,boot)).toEqual([
+  'setup.createdState=appleQueriedOwnedState(JSON.parse(await run("ios-created-readback",tool,appleDeviceQuery(serial))),serial,runtime.identifier,ownedName);assert(setup.createdState==="Shutdown","IOS_CREATED_TARGET_STATE_REFUSED");',
+  'setup.deviceQuery="OWNED_UUID_FILTER";',
+ ]);
+ expect(lines[boot]).toBe('await run("ios-boot",tool,["simctl","boot",serial]);await run("ios-boot-readiness",tool,["simctl","bootstatus",serial,"-b"],120_000);');
+ expect(lines[build]).toBe('await xcode("ios-build-ui-runner",["build-for-testing","-project",project,"-scheme","NativeJourney","-destination",`platform=iOS Simulator,id=${serial}`,"-derivedDataPath",derived,"CODE_SIGNING_ALLOWED=NO",`NALANDA_SIM_APP=${packagePath}`]);');
+ expect(boot).toBeLessThan(build);
+ expect(build).toBeLessThan(digest);
+ expect(lines[digest]).toContain('copiedHash=packageDigest(copied);assert(copiedHash===packageHash,"IOS_TEST_TARGET_PACKAGE_SUBSTITUTED");');
+ expect(digest).toBeLessThan(light-1);
+ expect(lines.slice(boot+1,light-1).filter(line=>line.includes("await "))).toEqual([lines[build]]);
+});
+
+it("Apple target readiness verifies the exact Booted owner immediately before each appearance",()=>{
+ const {lines,once,light}=appleLightHandoff();
+ const dark=once('await verifyAppleAppearance(command,serial,"dark",setup)');
+ const proof='setup.bootState=appleQueriedOwnedState(JSON.parse(await command("ios-target-readback",appleDeviceQuery(serial))),serial,runtime.identifier,ownedName);assert(setup.bootState==="Booted","IOS_OWNED_BOOT_STATE_REFUSED");';
+ expect(lines.flatMap((line,i)=>line.includes('command("ios-target-readback"')?[i]:[])).toEqual([light-1,dark-1]);
+ expect(lines[light-1]).toBe(proof);
+ expect(lines[dark-1]).toBe(proof);
+ expect(lines[light+1]).toContain('await xcode("ios-real-ui-journey",[...testArgs,');
+ expect(lines[dark+1]).toContain('await xcode("ios-dark-locked-layout",[...testArgs,');
+});
+
+it("Apple target readiness refuses cleanup mutation when the fresh ownership query throws",async()=>{
+ const calls:{stage:string;args:string[]}[]=[];
+ const result=await cleanupAppleTarget(async(stage,args)=>{
+  calls.push({stage,args});
+  throw Error(secret);
+ },ownedId,ownedRuntime,ownedName,()=>false);
+ expect(calls).toEqual([{stage:"ios-cleanup-ownership-readback",args:appleDeviceQuery(ownedId)}]);
+ expect(result).toEqual({status:"UNRECONCILED",initialState:"NOT_OBSERVED",shutdownCommand:"NOT_EXECUTED",
+  shutdownState:"NOT_OBSERVED",deleteCommand:"NOT_EXECUTED",finalState:"NOT_OBSERVED",cause:"IOS_CLEANUP_OWNERSHIP_UNVERIFIED"});
+ excluded(result);
+});
+
 it("Apple light handoff requires a built runner and a verified copy before setting appearance",()=>{
  const {lines,once,light}=appleLightHandoff();
  const build=once('await xcode("ios-build-ui-runner",');
@@ -1544,7 +1588,7 @@ it.each(["DISABLED","ENABLED"] as const)("ORDERED-IME B still evaluates a fresh 
     return navigationFixtureTree(navigationFixtureText("Welcome back")+coldRestartPin()+
       navigationFixtureButton("Unlock app",{enabled:typed&&mode==="ENABLED"?"true":"false"}));
   },async slot=>{events.push(slot);return "WITHHOLD_BACK" as const;});
-  a.run=async args=>{events.push(args[2]);if(args[2]==="text")typed=true;return "";};
+  a.run=async args=>{events.push(args[2]);if(args[2]==="text")typed=true;return args[1]==="am"&&args[2]==="start"?"Status: ok":"";};
   const result=await journey(a,pin,async(id,action)=>{if(id==="B-invalid-pin"){a.beginScenario();await action();}})
     .then(()=>null,error=>a.failure(error));
   const common=["initial","initial","tap","text","B_SHORT","fresh"];
@@ -1561,7 +1605,7 @@ it("ORDERED-IME routes C lock and resume through distinct fresh PIN entries",asy
   // Isolate routing. Only navigation and non-input state assertions use fake ports here.
   a.tap=async()=>{};
   a.text=async()=>[];
-  a.run=async args=>{actions.push(args[2]==="keyevent"?args[3]:args[2]);return "";};
+  a.run=async args=>{actions.push(args[2]==="keyevent"?args[3]:args[2]);return args[1]==="am"&&args[2]==="start"?"Status: ok":"";};
   await journey(a,pin,async(id,action)=>{
     if(id==="C-local-vault-empty"||id==="D-explicit-lock-and-os-background")await action();
   });
@@ -1668,3 +1712,55 @@ it("G-CONTEXT never labels a direct unlock outside the G journey",async()=>{
   expect(failure.predicate).toBe("PIN_FIELD_UNIQUE");
   expect(failure.context).toEqual(["PIN_FIELD_UNIQUE"]);excluded(failure);
 },5000);
+
+it.each([
+  ["zero-exit timeout", "Starting: Intent\nStatus: timeout\nWaitTime: 8123\nComplete\n"],
+  ["missing result", ""],
+  ["unknown status", "Status: pending\nComplete"],
+  ["lookalike success", "Status: okay\nComplete"],
+  ["duplicate success", "Status: ok\nStatus: ok\nComplete"],
+  ["contradiction", "Status: ok\r\nStatus: timeout\r\nComplete"],
+  ["indented conflict", "Status: ok\n\tstatus : timeout\nComplete"],
+  ["error", "Error: " + secret + "\nStatus: ok\nComplete"],
+  ["exception", hostPath + " Exception " + pin + "\nStatus: ok\nComplete"],
+] as const)("LAUNCH-STATUS refuses %s before reading the first screen", async (_kind, output) => {
+  const device = new Android("source-only-adb", "emulator-5580", root);
+  const calls: string[][] = [];
+  let captures = 0;
+  device.run = async args => { calls.push([...args]); return output; };
+  device.captureTreeUsing(async () => { captures++; throw Error("UNEXPECTED_CAPTURE"); });
+
+  const failure = await journey(device, pin, async (id, action) => {
+    if (id === "A-clean-launch") { device.beginScenario(); await action(); }
+  }).then(() => { throw Error("UNEXPECTED_LAUNCH_SUCCESS"); }, error => device.failure(error));
+
+  expect(calls).toEqual([["shell", "am", "start", "-W", "-n", appId + "/.MainActivity"]]);
+  expect(captures).toBe(0);
+  expect(failure).toMatchObject({ cause: "ANDROID_ACTIVITY_LAUNCH_REFUSED", successfulTrees: 0, waitObservation: null });
+  excluded(failure);
+});
+
+it.each([
+  ["fresh", "Starting: Intent\nStatus: ok\nLaunchState: COLD\nWaitTime: 201\nComplete\n"],
+  ["resume", "Warning: Activity not started, its current task has been brought to the front\r\nStatus: ok\r\nWaitTime: 12\r\nComplete\r\n"],
+] as const)("LAUNCH-STATUS accepts %s and preserves the independent window refusal", async (_kind, output) => {
+  const device = new Android("source-only-adb", "emulator-5580", root);
+  let starts = 0, captures = 0;
+  device.run = async args => {
+    expect(args).toEqual(["shell", "am", "start", "-W", "-n", appId + "/.MainActivity"]);
+    starts++;
+    return output;
+  };
+  device.captureTreeUsing(async () => { captures++; throw Error("ANDROID_NATIVE_HINT_CAPTURE_REFUSED"); });
+
+  const failure = await journey(device, pin, async (id, action) => {
+    if (id === "A-clean-launch") { device.beginScenario(); await action(); }
+  }).then(() => { throw Error("UNEXPECTED_LOCKED_SUCCESS"); }, error => device.failure(error));
+
+  expect(starts).toBe(1);
+  expect(captures).toBe(1);
+  expect(failure).toMatchObject({
+    predicate: "UI_TREE_NATIVE_HINT_CAPTURE", cause: "ANDROID_NATIVE_HINT_CAPTURE_REFUSED", successfulTrees: 0,
+  });
+  excluded(failure);
+});
