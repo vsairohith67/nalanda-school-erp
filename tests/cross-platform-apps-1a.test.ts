@@ -176,6 +176,39 @@ describe("CROSS-PLATFORM-APPS-1A software boundary", () => {
     }
   });
 
+  describe("Linux compiler prerequisites", () => {
+    const readStep = () => {
+      const workflow = source(".github/workflows/cross-platform-apps.yml").replace(/\r\n/g, "\n");
+      const linux = workflow.split("\n  minimum-linux:\n")[1].split(/^  [a-z][a-z0-9-]*:$/m)[0];
+      const step = linux.split("\n      - name: Native GTK and WebKit compiler prerequisites")[1].split("\n      - ")[0];
+      const commands = step.split("\n        run: |\n")[1].split("\n")
+        .map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+      return { step, commands };
+    };
+
+    it("requires the runner's own Ubuntu sources before using APT", () => {
+      const { step, commands } = readStep();
+      expect(step).toContain("shell: bash");
+      expect(commands.slice(0, -2)).toEqual([
+        "set -euo pipefail",
+        "ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources",
+        'test -s "$ubuntu_sources"',
+        "ubuntu_apt=(",
+        '-o "Dir::Etc::sourcelist=$ubuntu_sources"',
+        "-o Dir::Etc::sourceparts=/dev/null",
+        ")",
+      ]);
+    });
+
+    it("refreshes strictly and installs all nine packages using the same source scope", () => {
+      const { commands } = readStep();
+      expect(commands.slice(-2)).toEqual([
+        'sudo apt-get "${ubuntu_apt[@]}" -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false update',
+        'sudo apt-get "${ubuntu_apt[@]}" install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev',
+      ]);
+    });
+  });
+
   it("selects Tauri 2 through a dated, scored ADR", () => {
     const adr = source("docs/adr/ADR_CROSS_PLATFORM_APP_FRAMEWORK.md");
     expect(adr).toContain("Status: Accepted");
