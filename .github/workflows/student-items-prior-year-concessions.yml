@@ -66,10 +66,20 @@ jobs:
         id: document_fonts
         env:
           FONT_EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
         run: |
-          sudo apt-get update
+          set -euo pipefail
+          # These packages come from Ubuntu. Keep the runner's mirrors and signing policy
+          # without requiring unrelated vendor feeds or purging their cached lists.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          ubuntu_apt=(
+            -o "Dir::Etc::sourcelist=$ubuntu_sources"
+            -o Dir::Etc::sourceparts=/dev/null
+          )
+          sudo apt-get "${ubuntu_apt[@]}" -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false update
           echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" | sudo debconf-set-selections
-          sudo apt-get install -y cabextract fontconfig curl postgresql-client
+          sudo apt-get "${ubuntu_apt[@]}" install -y cabextract fontconfig curl postgresql-client
           sudo -n python3 tests/document-font-bootstrap.test.py
           sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_JOB,RUNNER_TEMP,GITHUB_ENV,FONT_EXPECTED_SHA python3 scripts/bootstrap-document-fonts.py prepare
       - run: pnpm exec tsx scripts/qa-shared-document-fonts.ts
