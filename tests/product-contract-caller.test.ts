@@ -11,7 +11,51 @@ import {startProductDaemon} from "../scripts/portable/producer-process";
 import {hashBytes} from "../scripts/portable/artifact-handoff";
 
 describe("HARNESS_ONLY authenticated draft contract and connected child/file caller",()=>{
- it.each([{recipeTail:"RUN corepack prepare pnpm@11.21.0 --activate\n"},{badNodeLayer:true},{badToolArchive:true}])("refuses unqualified recipe or false static byte association before build: %j",async options=>{const f=fixture(options);try{const r=await runProductBuildScan(f.workspace,f.verified(),f.get,f.harness());expect(r.complete).toBe(false);expect(r.processes.some(p=>p.stage==="build")).toBe(false);expect(r.inputDecision).toBe("REFUSED");}finally{f.dispose();}});
+ it.each([{recipeTail:"RUN corepack prepare pnpm@11.21.0 --activate\n"},{badNodeLayer:true},{badToolArchive:true}])("refuses unqualified recipe or false static byte association before build: %j",async options=>{
+  const start=performance.now();
+  const mark=(phase:string)=>console.info("HARNESS_ONLY static input",phase,Math.round(performance.now()-start),"ms");
+  const f=fixture(options);
+  let preserve=false;
+  try{
+   const input=f.verified(), harness=f.harness(), map=harness.command;
+   mark("VERIFIED");
+   harness.command=(command,root)=>{
+    mark("DISCOVERY_START");
+    const actual=map(command,root);
+    mark("MAPPED");
+    return actual;
+   };
+   const r=await runProductBuildScan(f.workspace,input,f.get,harness);
+   preserve=!r.cleanupComplete||r.cleanupFailures.length>0||r.processes.some(p=>!p.settled);
+   mark("RETURNED");
+   expect(r.complete).toBe(false);
+   expect(r.processes.some(p=>p.stage==="build")).toBe(false);
+   expect(r.inputDecision).toBe("REFUSED");
+   expect(r.cleanupFailures).toEqual([]);
+   expect(r.cleanupComplete).toBe(true);
+   if("recipeTail" in options){
+    expect(r.stage).toBe("bind-context");
+    expect(r.failures).toEqual(["PRODUCT_OFFLINE_RECIPE_MATERIALS_UNQUALIFIED"]);
+    expect(r.processes).toEqual([]);
+   }else{
+    // Only the offline adapter's fixed refusal is evidence here. A missing
+    // interpreter, a crash or an unrelated failed launch must fail this test.
+    expect(r.stage).toBe("inputs");
+    expect(r.failures).toEqual(["PRODUCT_INPUTS_PROCESS_FAILED"]);
+    expect(r.processes).toHaveLength(1);
+    const [p]=r.processes;
+    expect(p).toMatchObject({stage:"inputs",exit:1,signal:null,settled:true,
+     timedOut:false,interrupted:false,startupFailed:false,ioFailed:false,stdoutBytes:0});
+    const refused=["\n","\r\n"].some(eol=>{
+     const line="PRODUCT_OFFLINE_ADAPTER_REFUSED"+eol;
+     return p.stderrBytes===Buffer.byteLength(line)&&p.stderrSha256===hashBytes(line);
+    });
+    expect(refused).toBe(true);
+   }
+  }finally{
+   if(!preserve)f.dispose();
+  }
+ });
  it("runs the complete connected path exactly once, binds product reports and cleans its owned root",async()=>{
   const f=fixture();try{
    // The real Python adapter requires the same native identity as its Node caller.

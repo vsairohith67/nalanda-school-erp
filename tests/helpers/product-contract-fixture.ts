@@ -51,11 +51,15 @@ export function fixture(options:{recipeTail?:string;badNodeLayer?:boolean;badToo
  const verified=()=>verifyInputs(envelope(),get,policy);
  let python: string | undefined;
  // Refused inputs need no adapter. Resolve only on explicit Python use or a mapped child.
- const resolvePython=()=>python??=execFileSync("python",["-c","import sys;print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
+ // These two byte-association fixtures use only the standard library. Isolate
+ // discovery and the real adapter from user paths, site hooks and PYTHON*.
+ const staticFlags=options.badNodeLayer||options.badToolArchive?["-I","-S"]:[];
+ const resolvePython=()=>python??=execFileSync("python",[...staticFlags,"-c","import sys;print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
  const standin=path.join(root,"HARNESS_ONLY_child.py");writeFileSync(standin,STANDIN);
  const harness=(scenario="positive"):ProductHarness=>({classification:"HARNESS_ONLY",command:(command,work)=>{
   if((command.stage==="build"&&scenario==="startup")||(command.stage==="grype"&&scenario==="scanner-startup"))return {...command,tool:path.join(root,"missing-executable")};
   if(["build","syft","trivy","grype","trivy-db-status","grype-db-status"].includes(command.stage))return {stage:command.stage,tool:resolvePython(),args:[standin,command.stage,work,d.source,d.architecture,scenario],timeoutMs:scenario==="timeout"&&command.stage==="build"?200:10000};
+  if(staticFlags.length&&command.stage==="inputs")return {...command,tool:resolvePython(),args:[...staticFlags,...command.args]};
   return {...command,tool:resolvePython()};
  }});
  return {root,workspace,d:d as InputDocument,blobs,put,get,policy,envelope,verified,harness,get python(){return resolvePython();},dispose:()=>rmSync(root,{recursive:true,force:true})};

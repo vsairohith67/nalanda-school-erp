@@ -543,6 +543,25 @@ export class Android {
     for (const forbidden of ["April fee", "Science lab supplies", "Hall booking", "Recent drafts"]) assert(!this.has(t, forbidden), "ANDROID_LOCKED_CONTENT_LEAK");
     return t;
   }
+  // During the cold restart between B and C a WebView can precede the lock
+  // screen. Check every capture for exposed drafts, even before the heading.
+  async coldLockHeading() {
+    const budget=textBudget(),predicate="STATE_LOCKED_WAIT";
+    return this.step(predicate,()=>this.waitFor(tree=>{
+      for(const forbidden of ["April fee","Science lab supplies","Hall booking","Recent drafts"]) {
+        if(this.has(tree,forbidden))throw new AndroidFailure(this.diagnostic("C_LOCKED_FORM_READY",Error("ANDROID_LOCKED_CONTENT_LEAK")));
+      }
+      assert(Date.now()<budget.deadline,"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY");
+      if(!this.has(tree,"Welcome back"))return false;
+      const headings=exactDisplay(tree,"Welcome back").filter(node=>
+        node.class!=="android.widget.Button"&&node.editable!=="true"&&node.clickable!=="true");
+      assert(headings.length<=1,"ANDROID_TEXT_NOT_UNIQUE");
+      assert(headings.length===1,"ANDROID_TEXT_TARGET_INELIGIBLE");
+      const heading=headings[0];
+      if(this.treeCapture||heading.bounds!==undefined)assert(rectangle(heading.bounds),"ANDROID_CONTROL_BOUNDS_INVALID");
+      return true;
+    },predicate,undefined,budget));
+  }
   /** E/G cold launches need a fresh form, not activity-start completion. No gestures. */
   async lockedForm() {
     const budget=textBudget(),predicate="STATE_LOCKED_FORM_WAIT";
@@ -573,7 +592,7 @@ export async function journey(a: Android, pin: string, record: (id: string, acti
   });
   await record("C-local-vault-empty", async () => {
     // B starts a fresh activity. am start -W does not establish the WebView form's readiness.
-    await a.check("C_LOCKED_FORM_READY",()=>a.locked());
+    await a.check("C_LOCKED_FORM_READY",()=>a.coldLockHeading());
     await a.unlock(pin,"C_UNLOCK"); await a.text("0 items"); await a.text("No remote server is configured.");
   });
   await record("F-remote-reference-draft-refusal", async () => {

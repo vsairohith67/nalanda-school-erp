@@ -1764,3 +1764,54 @@ it.each([
   });
   excluded(failure);
 });
+
+const cColdFailure=(a:Android)=>journey(a,pin,async(id,action)=>{
+  if(id==="C-local-vault-empty"){a.beginScenario();await action();}
+}).then(()=>{throw Error("UNEXPECTED_C_SUCCESS");},error=>a.failure(error));
+
+it.each(["April fee","Science lab supplies","Hall booking","Recent drafts"])("C cold lock refuses a transient %s leak before the heading",async label=>{
+  let reads=0;
+  const f=inputFixtureAdapter(()=>++reads===1?navigationFixtureTree(navigationFixtureText(label)):coldRestartReady());
+  const failure=await cColdFailure(f.a);
+  expect(failure).toMatchObject({predicate:"C_LOCKED_FORM_READY",cause:"ANDROID_LOCKED_CONTENT_LEAK",kind:"ASSERTION",
+    waitObservation:{completed:false,successfulTrees:1,negativeObservations:0}});
+  expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+});
+
+it.each([
+  ["substring",()=>navigationFixtureText("Welcome back later"),"ANDROID_TEXT_TARGET_INELIGIBLE"],
+  ["editable",()=>navigationFixtureField("","",{text:"Welcome back"}),"ANDROID_TEXT_TARGET_INELIGIBLE"],
+  ["button",()=>navigationFixtureButton("Welcome back"),"ANDROID_TEXT_TARGET_INELIGIBLE"],
+  ["duplicate",()=>navigationFixtureText("Welcome back")+navigationFixtureText("Welcome back"),"ANDROID_TEXT_NOT_UNIQUE"],
+  ["empty bounds",()=>navigationFixtureNode({text:"Welcome back",bounds:"[0,0][0,0]"}),"ANDROID_CONTROL_BOUNDS_INVALID"],
+] as const)("C cold lock refuses %s heading before PIN entry",async(_label,heading,cause)=>{
+  const f=inputFixtureAdapter(()=>navigationFixtureTree(heading()+coldRestartPin()));
+  const failure=await cColdFailure(f.a);
+  expect(failure).toMatchObject({predicate:"STATE_LOCKED_WAIT",cause,kind:"ASSERTION"});
+  expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+});
+
+it("C cold lock preserves a fatal helper refusal after the initial blank WebView",async()=>{
+  let reads=0;
+  const f=inputFixtureAdapter(()=>{
+    if(++reads===1)return coldRestartLoadingTree();
+    throw Error("ANDROID_NATIVE_HINT_CAPTURE_REFUSED");
+  });
+  const failure=await cColdFailure(f.a);
+  expect(failure).toMatchObject({context:["C_LOCKED_FORM_READY","STATE_LOCKED_WAIT","UI_TREE","UI_TREE_NATIVE_HINT_CAPTURE"],
+    predicate:"UI_TREE_NATIVE_HINT_CAPTURE",cause:"ANDROID_NATIVE_HINT_CAPTURE_REFUSED",kind:"UI_ACQUISITION",
+    successfulTrees:1,negativePredicateObservations:1,acquisitionFailures:0,
+    waitObservation:{completed:false,successfulTrees:1,negativeObservations:1,acquisitionFailures:0}});
+  expect(f.captures()).toBe(2);expect(f.calls).toEqual([]);excluded(failure);
+});
+
+it("C cold lock refuses a ready heading arriving at the original deadline",async()=>{
+  let now=0;
+  const clock=vi.spyOn(Date,"now").mockImplementation(()=>now);
+  try{
+    const f=inputFixtureAdapter(()=>{now=60_000;return coldRestartReady();});
+    const failure=await cColdFailure(f.a);
+    expect(failure).toMatchObject({predicate:"STATE_LOCKED_WAIT",cause:"ANDROID_EXPECTED_ACCESSIBILITY_STATE_NOT_READY",elapsedMs:60_000});
+    expect(f.captures()).toBe(1);expect(f.calls).toEqual([]);excluded(failure);
+  }finally{clock.mockRestore();}
+});
