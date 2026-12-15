@@ -9,9 +9,13 @@ import android.graphics.Rect;
 import android.graphics.Region;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Xml;
 import android.view.Display;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.ByteArrayOutputStream;
@@ -21,7 +25,7 @@ import java.util.List;
 import org.xmlpull.v1.XmlSerializer;
 
 /** Test-only public Android accessibility reader; never runs in the ERP process. */
-public final class SnapshotInstrumentation extends Instrumentation {
+public final class SnapshotInstrumentation extends Instrumentation implements UiAutomation.OnAccessibilityEventListener, Runnable {
     private static final String PRODUCT = "com.nalandaps.erp";
     private static final String PROTOCOL = "NPS_NATIVE_HINT_TREE_V1";
     private static final int LIMIT = 65536;
@@ -35,6 +39,10 @@ public final class SnapshotInstrumentation extends Instrumentation {
     private int windowId;
     private Rect visibleBounds;
     private BoundedBytes writer;
+    private final Object deliveryLock = new Object();
+    private long deliveredAt;
+    private long fencedAt;
+    private boolean fencePending;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -66,10 +74,17 @@ public final class SnapshotInstrumentation extends Instrumentation {
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-            automation.setServiceInfo(info);
-            // Same idle bounds as the platform dump; no connection retry or added sleep.
-            captureGuard = "IDLE_READINESS";
-            automation.waitForIdle(1000, 10000);
+            // Observe delivery time only during the ordinary tree request.
+            if (!imeRequest) automation.setOnAccessibilityEventListener(this);
+            try {
+                automation.setServiceInfo(info);
+                captureGuard = "IDLE_READINESS";
+                long configuredAt = SystemClock.uptimeMillis();
+                automation.waitForIdle(1000, 10000);
+                if (!imeRequest) awaitDeliveredIdle(configuredAt);
+            } finally {
+                if (!imeRequest) automation.setOnAccessibilityEventListener(null);
+            }
             if (imeRequest) {
                 String decision = draftIme(automation);
                 captureGuard = "SERIALIZATION";
@@ -132,6 +147,49 @@ public final class SnapshotInstrumentation extends Instrumentation {
             if (root != null) root.recycle();
             // Public finish disconnects UiAutomation and terminates this self-targeted process.
             finish(code, result);
+        }
+    }
+
+    // UiAutomation tracks event creation time. A delayed callback can carry a
+    // timestamp older than the current service configuration. Use local uptime
+    // only. No event contents or identity are read, retained or forwarded.
+    @Override public void onAccessibilityEvent(AccessibilityEvent ignored) {
+        synchronized (deliveryLock) {
+            deliveredAt = SystemClock.uptimeMillis();
+            deliveryLock.notifyAll();
+        }
+    }
+
+    // This marker runs on the same main looper as the accessibility callbacks.
+    // It accounts only for messages already ahead of it in the local queue.
+    @Override public void run() {
+        synchronized (deliveryLock) {
+            fencedAt = SystemClock.uptimeMillis();
+            fencePending = false;
+            deliveryLock.notifyAll();
+        }
+    }
+
+    private void awaitDeliveredIdle(long configuredAt) throws InterruptedException {
+        Looper main = getTargetContext().getMainLooper();
+        require(main != null && Looper.myLooper() != main);
+        Handler handler = new Handler(main);
+        synchronized (deliveryLock) {
+            for (;;) {
+                long now = SystemClock.uptimeMillis();
+                long remaining = 10000 - (now - configuredAt);
+                require(remaining > 0);
+                long quietAt = Math.max(configuredAt, deliveredAt) + 1000;
+                if (fencedAt >= quietAt) return;
+                if (fencePending) {
+                    deliveryLock.wait(remaining);
+                } else if (now < quietAt) {
+                    deliveryLock.wait(Math.min(remaining, quietAt - now));
+                } else {
+                    fencePending = true;
+                    require(handler.post(this));
+                }
+            }
         }
     }
 

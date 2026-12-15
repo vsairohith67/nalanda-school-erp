@@ -376,6 +376,60 @@ it("ROOT-READY rechecks current foreground identity before the unchanged bounded
   expect(java).toContain("boolean product = PRODUCT.contentEquals(owner)");
   expect(java).toContain("require(PRODUCT.contentEquals(item.getPackageName()) && item.getWindowId() == windowId)");
 });
+it("DELIVERED-IDLE shares the original platform budget and ends before one root acquisition",()=>{
+  const java=rootSource();
+  const body=java.slice(java.indexOf("public void onStart()"),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
+  inOrder(body,[
+    "if (!imeRequest) automation.setOnAccessibilityEventListener(this);","try {",
+    "automation.setServiceInfo(info);",'captureGuard = "IDLE_READINESS";',
+    "long configuredAt = SystemClock.uptimeMillis();","automation.waitForIdle(1000, 10000);",
+    "if (!imeRequest) awaitDeliveredIdle(configuredAt);","finally {",
+    "if (!imeRequest) automation.setOnAccessibilityEventListener(null);",
+    "if (imeRequest)","draftIme(automation)","return;","root = foregroundRoot(automation);","requireProductRoot(root);",
+  ]);
+  expect(java.match(/\.waitForIdle\(/g)).toHaveLength(1);
+  expect(java.match(/\.setOnAccessibilityEventListener\(/g)).toHaveLength(2);
+  expect(java.match(/awaitDeliveredIdle\(configuredAt\)/g)).toHaveLength(1);
+});
+it("DELIVERED-IDLE ignores every event field and schedules only the existing helper instance",()=>{
+  const java=rootSource();
+  expect(java).toContain("extends Instrumentation implements UiAutomation.OnAccessibilityEventListener, Runnable");
+  const callback=java.slice(java.indexOf("@Override public void onAccessibilityEvent("),java.indexOf("@Override public void run()"));
+  const block=callback.slice(0,callback.indexOf("\n    }")+6);
+  expect(block.replace(/\s+/g," ").trim()).toBe("@Override public void onAccessibilityEvent(AccessibilityEvent ignored) { synchronized (deliveryLock) { deliveredAt = SystemClock.uptimeMillis(); deliveryLock.notifyAll(); } }");
+  const ready=java.slice(java.indexOf("@Override public void run()"),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
+  inOrder(ready,[
+    "synchronized (deliveryLock)","fencedAt = SystemClock.uptimeMillis();","fencePending = false;","deliveryLock.notifyAll();",
+    "Looper main = getTargetContext().getMainLooper();","require(main != null && Looper.myLooper() != main);",
+    "Handler handler = new Handler(main);","fencePending = true;","require(handler.post(this));",
+  ]);
+  expect(ready).not.toMatch(/getWindows|getRoot|putString|executeShellCommand|injectInputEvent|sleep\(|postDelayed|new Runnable|catch\s*\(/);
+});
+it("DELIVERED-IDLE requires a queue marker after both configuration and the most recent delivery",()=>{
+  const java=rootSource();
+  const ready=java.slice(java.indexOf("private void awaitDeliveredIdle("),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
+  inOrder(ready,[
+    "synchronized (deliveryLock)","for (;;)","long now = SystemClock.uptimeMillis();",
+    "long remaining = 10000 - (now - configuredAt);","require(remaining > 0);",
+    "long quietAt = Math.max(configuredAt, deliveredAt) + 1000;","if (fencedAt >= quietAt) return;",
+    "if (fencePending)","deliveryLock.wait(remaining);","else if (now < quietAt)",
+    "deliveryLock.wait(Math.min(remaining, quietAt - now));","else {","fencePending = true;","require(handler.post(this));",
+  ]);
+  expect(ready.match(/\breturn\b/g)).toHaveLength(1);
+  expect(ready.match(/\.wait\(/g)).toHaveLength(2);
+});
+it("DELIVERED-IDLE fails before evaluating a locked screen or issuing any input on readiness refusal",async()=>{
+  const s=fixture({instrument:request=>refusedFrame("IDLE_READINESS",request)});
+  const a=new Android("synthetic-adb","emulator-5580",process.cwd());
+  a.captureTreeUsing(()=>s.reader.capture());a.beginScenario();
+  const unexpected=vi.fn(async()=>{throw Error("UNEXPECTED_ANDROID_ACTION");});a.run=unexpected;
+  const failure=await a.locked().then(()=>{throw Error("UNEXPECTED_LOCKED_PASS");},error=>a.failure(error));
+  expect(failure).toMatchObject({predicate:"UI_TREE_NATIVE_HINT_CAPTURE",kind:"UI_ACQUISITION",cause:refusal,
+    context:["STATE_LOCKED_WAIT","UI_TREE","UI_TREE_NATIVE_HINT_CAPTURE"],successfulTrees:0,negativePredicateObservations:0});
+  expect(s.reader.state.captureFailure).toEqual({stage:"INSTRUMENTATION",guard:"NATIVE_REFUSAL",nativeGuard:"IDLE_READINESS"});
+  expect(s.run).toHaveBeenCalledTimes(1);expect(s.reader.state.captures).toBe(0);
+  expect(unexpected).not.toHaveBeenCalled();privateFree(s);
+},5000);
 it("ROOT-READY stops A on window authority refusal with no retry key or private output",async()=>{
   for(const tag of ["TREE_WINDOW_LIST","TREE_WINDOW_SCOPE","TREE_WINDOW_FOCUS","TREE_WINDOW_MISSING","ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_MISMATCH","TREE_WINDOW_REFRESH","WINDOW_OWNERSHIP","ROOT_VISIBILITY"]){
     const s=fixture({instrument:request=>refusedFrame(tag,request)});
