@@ -24,8 +24,26 @@ function freshDraftForm(): DraftForm {
   return { type: "FEE_PAYMENT", summary: "", amount: "", primaryRef: "", secondaryRef: "", tertiaryRef: "", academicYear: "2026-27" };
 }
 
+// Packaged Tauri pages must never select the browser's sample workspace
+// because the native bridge did not load. An origin only restricts access.
+function appSurface(): "NATIVE" | "PREVIEW" | "UNAVAILABLE" {
+  const page = typeof window === "undefined" ? undefined : window.location;
+  const packaged = page?.protocol === "tauri:" || page?.origin === "http://tauri.localhost" || page?.origin === "https://tauri.localhost";
+  if (!packaged) return isNativeRuntime() ? "NATIVE" : "PREVIEW";
+  try {
+    const bridge = (window as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
+    return isNativeRuntime() && typeof bridge?.invoke === "function" ? "NATIVE" : "UNAVAILABLE";
+  } catch {
+    return "UNAVAILABLE";
+  }
+}
+
+const startupFailure = "The app could not start securely. Close and reopen it before trying again.";
+
 export function App() {
-  const [locked, setLocked] = useState(isNativeRuntime());
+  const [surface] = useState(appSurface);
+  const surfaceAvailable = () => surface !== "UNAVAILABLE" && appSurface() === surface;
+  const [locked, setLocked] = useState(surface !== "PREVIEW");
   const [vault, setVault] = useState<VaultSession | null>(null);
   const [tokens, setTokens] = useState<NativeTokens | null>(null);
   const vaultGeneration = useRef(0);
@@ -37,7 +55,7 @@ export function App() {
   const [referencePack, setReferencePack] = useState<ReferencePack | null>(null);
   const [online, setOnline] = useState(navigator.onLine);
   const [active, setActive] = useState("workspace");
-  const [drafts, setDrafts] = useState(seedDrafts);
+  const [drafts, setDrafts] = useState<LocalDraft[]>(() => surface === "PREVIEW" ? seedDrafts : []);
   const [profile, setProfile] = useState<AppProfile>({ name: "LOADING", origin: null, remoteConfigured: false, minimumServerVersion: "0.1.0", appVersion: APP_VERSION });
   const [compatibility, setCompatibility] = useState<"UNKNOWN" | "READY" | "UPDATE_REQUIRED" | "SERVER_INCOMPATIBLE" | "MAINTENANCE" | "FEATURE_DISABLED">("UNKNOWN");
   const [form, setForm] = useState(freshDraftForm);
@@ -47,6 +65,7 @@ export function App() {
   const pending = useMemo(() => drafts.filter((draft) => !["SYNCED", "REJECTED"].includes(draft.state)).length, [drafts]);
 
   useEffect(() => {
+    if (!surfaceAvailable()) return;
     appProfile().then(setProfile).catch(() => setProfile({ name: "PROFILE_ERROR", origin: null, remoteConfigured: false, minimumServerVersion: "0.1.0", appVersion: APP_VERSION }));
     const markOnline = () => setOnline(true);
     const markOffline = () => setOnline(false);
@@ -130,12 +149,13 @@ export function App() {
   }
 
   async function unlock(pin: string) {
-    if (!isNativeRuntime()) { setLocked(false); return; }
     if (lockPending.current) await lockPending.current;
+    if (!surfaceAvailable()) throw new Error(startupFailure);
+    if (surface === "PREVIEW") { setLocked(false); return; }
     const generation=++vaultGeneration.current;
     await completeVaultUnlock({
       open:()=>VaultSession.unlock(pin),
-      current:()=>generation===vaultGeneration.current && document.visibilityState!=="hidden",
+      current:()=>generation===vaultGeneration.current && document.visibilityState!=="hidden" && surfaceAvailable(),
       read:async session=>{
         await session.initialize();
         const storage=new NativeOfflineStorageAdapter(session);
@@ -304,6 +324,11 @@ export function App() {
     lockPending.current = null;
     setResetState(null);
   }
+
+  if (!surfaceAvailable()) return <main className="lock-screen"><div className="lock-card">
+    <h1>App unavailable</h1>
+    <p role="alert">{startupFailure}</p>
+  </div></main>;
 
   if (locked) return <LockScreen onUnlock={unlock} profile={profile}
     resetPending={resetState === "ERASING"} resetFailed={resetState === "LOCAL_RESET_FAILED"}

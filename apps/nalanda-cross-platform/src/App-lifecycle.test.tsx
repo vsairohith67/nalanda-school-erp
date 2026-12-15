@@ -6,7 +6,7 @@ import {setImmediate as nextDraftTurn} from "node:timers/promises";
 // UNIT_OR_CONTRACT: real App closures; React scheduling, DOM and vault IO doubled.
 const h=vi.hoisted(()=>({states:[] as any[],refs:[] as any[],effects:[] as any[],s:0,r:0,e:0,visibility:()=>{},sessions:[] as any[],stores:new WeakMap<object,any>(),kinds:[] as Array<string|null>,captureUpdates:false,uiUpdates:[] as Array<{kind:string;value:any}>}));
 vi.mock("react",async original=>({...await original<typeof import("react")>(),useState:(initial:any)=>{const i=h.s++;if(!(i in h.states)){const value=typeof initial==="function"?initial():initial;h.states[i]=value;h.kinds[i]=Array.isArray(value)?"drafts":value&&typeof value==="object"&&"summary" in value&&"amount" in value&&"primaryRef" in value?"form":value===""?"text":null;}return [h.states[i],(v:any)=>{const value=typeof v==="function"?v(h.states[i]):v;const kind=h.kinds[i];if(h.captureUpdates&&kind)h.uiUpdates.push({kind,value});h.states[i]=value;}];},useRef:(initial:any)=>{const i=h.r++;return h.refs[i]??(h.refs[i]={current:initial});},useMemo:(f:any)=>f(),useEffect:(f:any)=>{h.effects[h.e++]=f;}}));
-vi.mock("./native",()=>({appProfile:async()=>({name:"SYNTHETIC_QA",origin:null,remoteConfigured:true,minimumServerVersion:"0.1.0",appVersion:"0.1.0"}),observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:()=>true,VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:vi.fn(async()=>{}),recordDiagnostic:async()=>{}}));
+vi.mock("./native",()=>({appProfile:async()=>({name:"SYNTHETIC_QA",origin:null,remoteConfigured:true,minimumServerVersion:"0.1.0",appVersion:"0.1.0"}),observeDraftSave:vi.fn(),exportDiagnostics:async()=>{},isNativeRuntime:vi.fn(()=>true),VaultSession:{unlock:async()=>h.sessions.shift()},resetLocalCache:vi.fn(async()=>{}),recordDiagnostic:async()=>{}}));
 vi.mock("./auth",()=>({APP_VERSION:"0.1.0",invalidateNativeCredentialWork:async()=>{},nativeCredentialGeneration:()=>0,
   usableNativeAccess: () => false,
   refreshNativeTokens: async (session: any) => session.auth.tokens,
@@ -18,7 +18,7 @@ vi.mock("./offline-adapter",()=>({NativeOfflineStorageAdapter:class{constructor(
   if (owner.storage) return owner.storage;
 }drafts={list:async()=>h.stores.get(this.owner)?.rows??[],put:(draft:any)=>{const store=h.stores.get(this.owner);if(!store)throw Error("UNIT_UNEXPECTED_DRAFT_WRITE");return store.put(draft,this.owner);}};references={current:async()=>h.stores.get(this.owner)?.reference??null};referenceCommit={read:async()=>null};}}));
 import {App} from "./App";
-import {observeDraftSave,resetLocalCache} from "./native";
+import {isNativeRuntime,observeDraftSave,resetLocalCache} from "./native";
 function render(){h.s=h.r=h.e=0;const tree=App();h.effects[1]();return tree;}
 function find(tree:any,predicate:(x:any)=>boolean):any{if(!tree||typeof tree!=="object")return; if(predicate(tree))return tree;for(const child of [tree.props?.children].flat(Infinity)){const found=find(child,predicate);if(found)return found;}}
 beforeEach(()=>{h.states=[];h.refs=[];h.effects=[];h.sessions=[];h.stores=new WeakMap();h.kinds=[];h.captureUpdates=false;h.uiUpdates=[];vi.mocked(resetLocalCache).mockReset().mockResolvedValue(undefined);vi.stubGlobal("navigator",{onLine:true});vi.stubGlobal("document",{visibilityState:"visible",addEventListener:(_n:string,f:any)=>{h.visibility=f;},removeEventListener:()=>{}});});
@@ -657,4 +657,109 @@ it("Native paise requires exact misc rate equality and preserves a committed amo
     expect(notice.props.children[0]).toBe("Use the current configured rate of ₹2.70 for this offline draft.");
     expect(draftFields().form.amount).toBe("2.71");
   }finally{await f.cleanup();}
+});
+
+function appLaunchPage(address: string, bridge?: unknown) {
+  const page: { location: URL; __TAURI_INTERNALS__?: unknown } = { location: new URL(address) };
+  if (bridge !== undefined) page.__TAURI_INTERNALS__ = bridge;
+  vi.stubGlobal("window", page);
+  vi.mocked(isNativeRuntime).mockImplementation(() => "__TAURI_INTERNALS__" in page);
+  return page;
+}
+
+function restoreLaunchPage() {
+  vi.mocked(isNativeRuntime).mockReset();
+  vi.unstubAllGlobals();
+}
+
+function requireBlockedLaunch() {
+  const screen = render();
+  expect(screen.type).toBe("main");
+  expect(screen.props.className).toBe("lock-screen");
+  expect(find(screen, node => node.props?.role === "alert")?.props.children).toContain("could not start securely");
+  expect(find(screen, node => node.props?.className === "app-frame" || node.props?.onUnlock ||
+    node.type === "input" || node.type === "button" || node.props?.className === "draft-row")).toBeUndefined();
+  expect(h.states[h.kinds.indexOf("drafts")]).toEqual([]);
+}
+
+for (const address of ["tauri://localhost/", "http://tauri.localhost/", "https://tauri.localhost/"]) {
+  it("Packaged launch blocks missing native support on " + address, () => {
+    try {
+      const page = appLaunchPage(address);
+      requireBlockedLaunch();
+      expect(h.effects[0]()).toBeUndefined();
+      page.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+      requireBlockedLaunch();
+    } finally { restoreLaunchPage(); }
+  });
+}
+
+it("Packaged launch rejects a malformed bridge before showing the PIN", () => {
+  try {
+    appLaunchPage("tauri://localhost/", { invoke: "unavailable" });
+    requireBlockedLaunch();
+  } finally { restoreLaunchPage(); }
+});
+
+it("Packaged launch refuses a bridge whose access throws", () => {
+  try {
+    const page = appLaunchPage("https://tauri.localhost/");
+    Object.defineProperty(page, "__TAURI_INTERNALS__", { get: () => { throw Error("synthetic bridge error"); } });
+    requireBlockedLaunch();
+  } finally { restoreLaunchPage(); }
+});
+
+it("Packaged launch retains ordinary lock and restores only session drafts", async () => {
+  try {
+    const invoke = vi.fn();
+    appLaunchPage("tauri://localhost/", { invoke });
+    const locked = render();
+    expect(typeof locked.props.onUnlock).toBe("function");
+    expect(h.states[h.kinds.indexOf("drafts")]).toEqual([]);
+    const session = { initialize: vi.fn(async () => {}), getSecureJson: async () => null, deviceId: async () => "unit" };
+    h.sessions = [session];
+    await locked.props.onUnlock("1".repeat(8));
+    expect(session.initialize).toHaveBeenCalledOnce();
+    expect(render().props.className).toBe("app-frame");
+    expect(h.states[h.kinds.indexOf("drafts")]).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  } finally { restoreLaunchPage(); }
+});
+
+it("Packaged launch refuses a stale unlock callback after bridge loss", async () => {
+  try {
+    const page = appLaunchPage("http://tauri.localhost/", { invoke: vi.fn() });
+    const locked = render();
+    const open = vi.fn();
+    h.sessions = [{ initialize: open }];
+    delete page.__TAURI_INTERNALS__;
+    await expect(locked.props.onUnlock("1".repeat(8))).rejects.toThrow("could not start securely");
+    expect(open).not.toHaveBeenCalled();
+    expect(h.sessions).toHaveLength(1);
+    requireBlockedLaunch();
+  } finally { restoreLaunchPage(); }
+});
+
+it("Packaged launch discards an opened session when native support disappears during restoration", async () => {
+  try {
+    const page = appLaunchPage("https://tauri.localhost/", { invoke: vi.fn() });
+    const lock = vi.fn(async () => {});
+    h.sessions = [{ lock, initialize: async () => { delete page.__TAURI_INTERNALS__; },
+      getSecureJson: async () => null, deviceId: async () => "unit" }];
+    const locked = render();
+    await expect(locked.props.onUnlock("1".repeat(8))).rejects.toThrow("VAULT_UNLOCK_CANCELLED");
+    expect(lock).toHaveBeenCalledOnce();
+    requireBlockedLaunch();
+  } finally { restoreLaunchPage(); }
+});
+
+it("Packaged launch preserves browser preview on the Vite origin", () => {
+  try {
+    appLaunchPage("http://127.0.0.1:1420/");
+    const workspace = render();
+    expect(workspace.props.className).toBe("app-frame");
+    const drafts = h.states[h.kinds.indexOf("drafts")];
+    expect(drafts).toHaveLength(3);
+    expect(drafts.map((item: { id: string }) => item.id)).toEqual(["preview-1", "preview-2", "preview-3"]);
+  } finally { restoreLaunchPage(); }
 });

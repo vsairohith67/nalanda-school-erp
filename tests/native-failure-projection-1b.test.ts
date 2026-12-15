@@ -772,6 +772,99 @@ it("A-WELCOME keeps the full Swift query assertion and emits only at the clean l
  expect(swift).toContain("continueAfterFailure = false");
 });
 
+// A marker's validity and the presence of exact source messages are independent.
+it("A-EVIDENCE separates a missing return marker from a recorded false",()=>{
+ const absent=journeyDiagnostic([...welcomePrefix,aFailed].join("\n"));
+ const miss=journeyDiagnostic([...welcomePrefix,welcomeMiss,aFailed].join("\r\n"));
+ expect(absent).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"NO_RETURN_MARKER",sourceAssertionPresence:"NONE_OBSERVED"});
+ expect(miss).toMatchObject({welcomeWaitResult:"NOT_FOUND",welcomeReturnEvidence:"ACCEPTED",sourceAssertionPresence:"NONE_OBSERVED"});
+ expect(miss.stdout.firstKnownDiagnostic).toEqual(absent.stdout.firstKnownDiagnostic);
+ excluded(absent);excluded(miss);
+});
+
+it("A-EVIDENCE preserves a true return before a later profile or version failure",()=>{
+ for(const label of ["NO REMOTE SERVER CONFIGURED","App 0.1.0"]){
+  const later=swiftAssertion("XCTAssertTrue failed - Expected native state: "+label);
+  const steps=label==="App 0.1.0"?[aEntry("PROFILE"),aEntry("VERSION")]:[aEntry("PROFILE")];
+  const actual=journeyDiagnostic("",[...welcomePrefix,welcomeFound,aEntry("ABSENCE"),...steps,later,aFailed].join("\n"));
+  expect(actual).toMatchObject({welcomeWaitResult:"FOUND",welcomeReturnEvidence:"ACCEPTED",sourceAssertionPresence:"LATER_ONLY"});
+  expect(actual.stderr.firstKnownDiagnostic?.category).toBe("XCTEST_EXPECTED_STATE_NOT_FOUND");
+  excluded(actual);
+ }
+});
+
+it("A-EVIDENCE retains a masked exact assertion without changing the recorded child failure",()=>{
+ const output=path.join(root,"finite-ios-welcome-presence");mkdirSync(output);
+ const recorder=processRecorder(output,source);
+ const locked=swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back");
+ recorder.observe({...observation("ios-real-ui-journey"),exit:65,stdout:streams([...welcomePrefix,aFailed,locked].join("\n")),stderr:streams(secret+" "+hostPath)});
+ const actual=recorder.journeyDiagnostic("ios-real-ui-journey");
+ expect(actual).toMatchObject({lastCleanLaunchStep:"WELCOME",welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"NO_RETURN_MARKER",sourceAssertionPresence:"LOCKED_ONLY"});
+ expect(actual?.stdout.firstKnownDiagnostic).toEqual({category:"XCTEST_CASE_FAILED_MARKER",context:"A-clean-launch",state:"UNKNOWN",sourceBound:false});
+ expect(recorder.failure()).toEqual({stage:"ios-real-ui-journey",cause:"CHILD_EXIT_FAILED"});
+ expect(recorder.journey("ios-real-ui-journey")?.scenarios).toEqual([{scenario:"A-clean-launch",assertion:"NOT_COMPLETED"}]);
+ excluded(actual);
+});
+
+it("A-EVIDENCE rejects malformed duplicate late and cross-stream markers without disclosure",()=>{
+ const end=[...welcomePrefix,aFailed].join("\n");
+ for(const [out,err] of [
+  [[...welcomePrefix,welcomeMiss+secret,aFailed].join("\n"),""],
+  [[...welcomePrefix,welcomeFound,welcomeFound,aFailed].join("\n"),""],
+  [end+"\n"+welcomeFound,""],[end,welcomeMiss],
+ ] as const){
+  const actual=journeyDiagnostic(out,err);
+  expect(actual).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"REJECTED",sourceAssertionPresence:"NONE_OBSERVED"});
+  excluded(actual);
+ }
+});
+
+it("A-EVIDENCE distinguishes conflicting exact assertions from rejected framing",()=>{
+ const locked=swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back");
+ const later=swiftAssertion("XCTAssertTrue failed - Expected native state: App 0.1.0");
+ const trace=(marker:string)=>[...welcomePrefix,marker,aFailed].join("\n");
+ for(const [marker,message,presence] of [[welcomeFound,locked,"LOCKED_ONLY"],[welcomeMiss,later,"LATER_ONLY"],[welcomeFound,locked+"\n"+later,"BOTH"]] as const){
+  const actual=journeyDiagnostic(trace(marker),message);
+  expect(actual).toMatchObject({ordering:"PER_STREAM_ONLY",welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"CONTRADICTORY",sourceAssertionPresence:presence});
+  excluded(actual);
+ }
+ const rejected=journeyDiagnostic(trace(welcomeFound+"\n"+welcomeMiss),locked);
+ expect(rejected).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"REJECTED",sourceAssertionPresence:"LOCKED_ONLY"});
+ excluded(rejected);
+});
+
+it("A-EVIDENCE excludes foreign out-of-range and inexact assertion text",()=>{
+ const text="XCTAssertTrue failed - Expected native state: Welcome back";
+ const actual=journeyDiagnostic([...welcomePrefix,swiftAssertion(text,20,hostPath+"/Other.swift"),
+  swiftAssertion(text,source.lineCount+1),swiftAssertion(text+secret),aFailed].join("\n"));
+ expect(actual).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"NO_RETURN_MARKER",sourceAssertionPresence:"NONE_OBSERVED"});
+ excluded(actual);
+});
+
+it("A-EVIDENCE requires an incomplete A with ordered Welcome and a same-stream case end",()=>{
+ const locked=swiftAssertion("XCTAssertTrue failed - Expected native state: Welcome back");
+ const prefix=welcomePrefix.join("\n");
+ for(const [out,err] of [
+  [prefix+"\n"+locked,""],[prefix,aFailed],[[aBegin,aEntry("LAUNCH"),locked,aFailed].join("\n"),""],
+  [[aBegin,aEntry("WELCOME"),locked,aFailed].join("\n"),""],
+  [[...welcomePrefix,"NALANDA_NATIVE_SCENARIO:PASS:A-clean-launch","NALANDA_NATIVE_SCENARIO:BEGIN:B-invalid-pin",locked,aFailed].join("\n"),""],
+ ] as const){
+  const actual=journeyDiagnostic(out,err);
+  expect(actual).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"UNKNOWN",sourceAssertionPresence:"UNKNOWN"});
+  excluded(actual);
+ }
+});
+
+it("A-EVIDENCE leaves both fields unknown on pass invalid source and oversized input",()=>{
+ const trace=[...welcomePrefix,welcomeFound,aFailed].join("\n");
+ const oversized={length:64*1024*1024+1,toString:()=>{throw Error("UNBOUNDED_DECODE");}} as unknown as Buffer;
+ for(const actual of [journeyDiagnostic(trace,"",true),journeyDiagnostic(trace,"",false,{...source,lineCount:0}),
+  appleJourneyDiagnostic(oversized,Buffer.alloc(0),source,false)]){
+  expect(actual).toMatchObject({welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"UNKNOWN",sourceAssertionPresence:"UNKNOWN"});
+  excluded(actual);
+ }
+});
+
 it.each(aSteps)("A launch checkpoint observes only entry through %s",step=>{
  const trace=[aBegin,...aSteps.slice(0,aSteps.indexOf(step)+1).map(aEntry),secret,hostPath,pin,aFailed].join("\r\n");
  const actual=journeyDiagnostic(trace);

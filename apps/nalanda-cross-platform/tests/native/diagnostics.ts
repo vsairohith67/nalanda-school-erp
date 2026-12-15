@@ -336,7 +336,7 @@ export function appleScenarioMarkers(stdout: Buffer, stderr: Buffer, processPass
 // process verdict or a cause replacement, and never expose raw messages/paths.
 export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:PublicSource,processPassed:boolean) {
   type Diagnostic={category:string;context:"A-clean-launch"|"UNKNOWN";state:"LOCKED"|"NO_REMOTE_PROFILE"|"VERSION"|"UNKNOWN";sourceBound:boolean};
-  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,welcomeWaitResult:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
+  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,welcomeWaitResult:"UNKNOWN" as const,welcomeReturnEvidence:"UNKNOWN" as const,sourceAssertionPresence:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
   if(processPassed)return empty("NOT_APPLICABLE_PROCESS_PASSED");
   if(stdout.length+stderr.length>64*1024*1024)return empty("UNAVAILABLE_OUTPUT_LIMIT");
   if(source.relativePath!==swiftSource || !Number.isSafeInteger(source.lineCount) || source.lineCount<1 || source.lineCount>10000 || !/^(?:\/|[A-Za-z]:[\\/])/.test(source.absolutePath) || /[\r\n]/.test(source.absolutePath))return empty("UNKNOWN_SOURCE_BINDING");
@@ -415,7 +415,16 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   const contradiction=welcome.value==="NOT_FOUND" && (count!==2 || welcome.laterFailure) ||
     welcome.value==="FOUND" && welcome.lockedFailure;
   const welcomeWaitResult=closed && !invalid && !welcome.invalid && !contradiction ? welcome.value : "UNKNOWN";
-  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,welcomeWaitResult,protocolStatus:protocol.status,stdout:out,stderr:err};
+  // Report only a bound, incomplete A with an ordered Welcome entry and case end.
+  // Presence describes exact source messages in either stream, never their order or the wait result.
+  const eligible=scenarioObservation==="A-clean-launch" && closed && !invalid && count>=2;
+  const welcomeReturnEvidence=!eligible ? "UNKNOWN" :
+    welcome.invalid ? "REJECTED" : contradiction ? "CONTRADICTORY" :
+    welcome.value==="UNKNOWN" ? "NO_RETURN_MARKER" : "ACCEPTED";
+  const sourceAssertionPresence=!eligible ? "UNKNOWN" :
+    welcome.lockedFailure ? (welcome.laterFailure ? "BOTH" : "LOCKED_ONLY") :
+    welcome.laterFailure ? "LATER_ONLY" : "NONE_OBSERVED";
+  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,welcomeWaitResult,welcomeReturnEvidence,sourceAssertionPresence,protocolStatus:protocol.status,stdout:out,stderr:err};
 }
 export function nativeIdentity(input: {source: string; tree: string; packageHash: string; run: string|undefined; attempt: string|undefined}) {
   const sha = (v: string, n: number) => new RegExp(`^[a-f0-9]{${n}}$`).test(v) ? v : null;
