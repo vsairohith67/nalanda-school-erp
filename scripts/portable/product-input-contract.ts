@@ -45,6 +45,29 @@ export function boundedJson(bytes:Buffer,max=8*1024*1024):any {
 export function safeRelative(value:unknown):asserts value is string {
  requireInput(typeof value==="string"&&value.length<=240&&/^[A-Za-z0-9_.@+/-]+$/.test(value)&&!value.startsWith("/")&&value.split("/").every(p=>p!==""&&p!=="."&&p!=="..")&&!value.toLowerCase().split("/").some(p=>/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/.test(p)),"INPUT_PATH_INVALID");
 }
+
+// Only signed source paths may contain literal Next.js route directories.
+// Keep the original spelling for collisions, Git tree hashes and filesystem I/O.
+export function safeSourceRelative(value: unknown): asserts value is string {
+  requireInput(typeof value === "string" && value.length <= 240, "INPUT_PATH_INVALID");
+  if (!value.startsWith("app/") || !/[()[\]]/.test(value)) {
+    safeRelative(value);
+    return;
+  }
+
+  const parts = value.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (i < parts.length - 1) {
+      if (i === 1 && part === "(public)") continue;
+      if (part === "[...path]" && value === "app/docs/[...path]/page.tsx") continue;
+      if (/^\[[A-Za-z][A-Za-z0-9]*\]$/.test(part)) continue;
+    }
+    safeRelative(part);
+    requireInput(!part.endsWith("."), "INPUT_PATH_INVALID");
+  }
+}
+
 function readBlob(reader:BlobReader,id:unknown,max=256*1024*1024) {
  requireInput(hash(id),"INPUT_HASH_INVALID");const bytes=reader(id as string);
  requireInput(Buffer.isBuffer(bytes)&&bytes.length>0&&bytes.length<=max&&hashBytes(bytes)===id,"INPUT_BYTES_SUBSTITUTED");return bytes;
@@ -114,7 +137,7 @@ export function verifyInputs(envelopeBytes:Buffer,reader:BlobReader,policy:Input
  requireInput(Number.isSafeInteger(d.issuedAt)&&Number.isSafeInteger(d.expiresAt)&&d.issuedAt<=policy.now&&d.expiresAt>policy.now&&d.expiresAt>d.issuedAt&&d.expiresAt-d.issuedAt<=6*3600000,"INPUT_EVIDENCE_STALE");
  nativeObject(d.custody,["repository","workflow","source","runId","attempt","job","private"]);for(const k of ["repository","workflow","source","runId","attempt","job"] as const)requireInput(d.custody[k]===d[k],"INPUT_CUSTODY_MISMATCH");requireInput(d.custody.private===true,"INPUT_PRIVATE_CUSTODY_REQUIRED");
  requireInput(Array.isArray(d.files)&&d.files.length>=7&&d.files.length<=30000,"INPUT_SOURCE_COVERAGE");
- const paths=new Set<string>();for(const f of d.files){nativeObject(f,["path","sha256","gitBlob","mode"]);safeRelative(f.path);requireInput(!paths.has(f.path.toLowerCase())&&hash(f.sha256)&&git.test(f.gitBlob)&&["100644","100755"].includes(f.mode),"INPUT_SOURCE_INVALID");paths.add(f.path.toLowerCase());}
+ const paths=new Set<string>();for(const f of d.files){nativeObject(f,["path","sha256","gitBlob","mode"]);safeSourceRelative(f.path);requireInput(!paths.has(f.path.toLowerCase())&&hash(f.sha256)&&git.test(f.gitBlob)&&["100644","100755"].includes(f.mode),"INPUT_SOURCE_INVALID");paths.add(f.path.toLowerCase());}
  for(const name of ["Dockerfile",".dockerignore","pnpm-lock.yaml","package.json","pnpm-workspace.yaml","config/synthetic-build-trust.json","config/backend-build-scan-tools.json"])requireInput(d.files.some(f=>f.path===name),"INPUT_SOURCE_COVERAGE");
  nativeObject(d.recipe,["path","sha256","review"]);requireInput(d.recipe.path==="Dockerfile"&&d.recipe.sha256===d.files.find(f=>f.path==="Dockerfile")?.sha256,"INPUT_RECIPE_MISMATCH");
  const review=json(reader,d.recipe.review);nativeObject(review,["source","tree","recipeSha256","configurationSha256","filesSha256"]);requireInput(review.source===d.source&&review.tree===d.tree&&review.recipeSha256===d.recipe.sha256&&review.configurationSha256===hashBytes(JSON.stringify(d.configuration))&&review.filesSha256===hashBytes(JSON.stringify(d.files)),"INPUT_REVIEW_BINDING");

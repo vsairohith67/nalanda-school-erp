@@ -8,7 +8,7 @@ import {readFileSync,writeFileSync,lstatSync,realpathSync,mkdirSync,existsSync,r
 import path from "node:path";
 import {pathToFileURL} from "node:url";
 import {hashBytes,verifyImageSecurityReports,type EvidenceFiles} from "./artifact-handoff";
-import {assertVerifiedInputs,boundedJson,requireInput,safeRelative,productionInputPolicy,verifyInputs,TOOL_NAMES,type VerifiedInputs,type BlobReader,type SourceFile} from "./product-input-contract";
+import {assertVerifiedInputs,boundedJson,requireInput,safeSourceRelative,productionInputPolicy,verifyInputs,TOOL_NAMES,type VerifiedInputs,type BlobReader,type SourceFile} from "./product-input-contract";
 import {createProducerRoot,validateProducerRoot,cleanupProducerRoot,producerPaths,type ProducerIdentity} from "./synthetic-build-lifecycle";
 import {captureProductProcess,productEnvironment,type ProductProcessReceipt} from "./producer-process";
 import {productionBuildCommand,bindProductionSources} from "./rootless-build-command";
@@ -34,7 +34,7 @@ export function sourceTree(files:SourceFile[]):string {
 }
 function sourceBytes(workspace:string,files:SourceFile[],expectedTree:string,copy?:string){
  requireInput(sourceTree(files)===expectedTree,"PRODUCT_SOURCE_TREE_MISMATCH");let total=0;
- for(const f of files){safeRelative(f.path);const file=path.join(workspace,f.path),bytes=privateFile(file,128*1024*1024);total+=bytes.length;requireInput(total<=512*1024*1024&&hashBytes(bytes)===f.sha256&&objectHash("blob",bytes)===f.gitBlob,"PRODUCT_SOURCE_BYTES_CHANGED");if(copy){write(path.join(copy,f.path),bytes);chmodSync(path.join(copy,f.path),f.mode==="100755"?0o500:0o400);}}
+ for(const f of files){safeSourceRelative(f.path);const file=path.join(workspace,f.path),bytes=privateFile(file,128*1024*1024);total+=bytes.length;requireInput(total<=512*1024*1024&&hashBytes(bytes)===f.sha256&&objectHash("blob",bytes)===f.gitBlob,"PRODUCT_SOURCE_BYTES_CHANGED");if(copy){write(path.join(copy,f.path),bytes);chmodSync(path.join(copy,f.path),f.mode==="100755"?0o500:0o400);}}
  if(copy){const trust=readFileSync(path.join(copy,"config/synthetic-build-trust.json"),"utf8");requireInput(JSON.parse(trust)===null,"PRODUCT_QA_TRUST_FORBIDDEN");}
 }
 function contextGuard(root:string,files:SourceFile[],tree:string){sourceBytes(root,files,tree);const expected=new Set(files.map(f=>f.path));const walk=(dir:string)=>{for(const name of readdirSync(dir)){const file=path.join(dir,name),s=lstatSync(file);requireInput(!s.isSymbolicLink()&&realpathSync(file)===file,"PRODUCT_CONTEXT_LINK");if(s.isDirectory())walk(file);else requireInput(expected.delete(path.relative(root,file).split(path.sep).join("/")),"PRODUCT_CONTEXT_EXTRA_FILE");}};walk(root);requireInput(expected.size===0,"PRODUCT_CONTEXT_INCOMPLETE");}
