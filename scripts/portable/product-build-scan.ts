@@ -149,7 +149,30 @@ cleanupProducerRoot(workspace,identity,"work","production");}catch(error){cleanu
  return {contract:"NALANDA_PRODUCT_BUILD_SCAN_RESULT_V1",classification:harness?"HARNESS_ONLY":acquisition?"MATERIAL_BUILD_SCAN_ONLY_NOT_PRODUCT":"BUILD_SCAN_ONLY_NOT_ADMITTED",product:acquisition?"NOT_BUILT":undefined,materialQualification:acquisition?(materialQualification??"INCOMPLETE_PROVENANCE_COLLECTION"):undefined,source:d.source,tree:d.tree,architecture:d.architecture,runId:d.runId,attempt:d.attempt,job:d.job,inputManifestSha256:input.manifestSha256,inputDecision:states.includes("INPUTS_VERIFIED_FOR_BUILD")?"INPUTS_VERIFIED_FOR_BUILD":"REFUSED",productDecision:acquisition?"NOT_BUILT":states.includes("BUILD_SCAN_ONLY_NOT_ADMITTED")&&failures.length===0?"BUILD_SCAN_ONLY_NOT_ADMITTED":"FAILED",materialDecision:acquisition?(states.includes("MATERIAL_BUILD_SCAN_ONLY_NOT_PRODUCT")&&failures.length===0?"MATERIAL_BUILD_SCAN_ONLY_NOT_PRODUCT":"FAILED"):undefined,runtimeAdmission:"EXTERNAL_RUNTIME_BLOCKED",admitted:false,releaseCleared:false,stage,states,failures:[...new Set(failures)],cleanupFailures,cleanupComplete:owned&&!existsSync(root)&&cleanupFailures.length===0,complete:states.includes(acquisition?"MATERIAL_BUILD_SCAN_ONLY_NOT_PRODUCT":"BUILD_SCAN_ONLY_NOT_ADMITTED")&&!failures.length&&!cleanupFailures.length,output:output?{archiveSha256:output.archiveSha256,indexSha256:output.indexSha256,manifestDigest:output.manifestDigest,configDigest:output.configDigest}:null,reports:reportCapture?.reports??{},reportHashes:reportCapture?.reportHashes??{},processes,partialOutput,rawRetention:retained?"OWNER_MANAGED_REGISTERED_CUSTODY":custody?"CUSTODY_NOT_COMPLETED_ROOT_RETAINED":"UNTIL_OWNED_CLEANUP"};
 }
 
-export async function productionMain(operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"ACQUIRE_DEPENDENCIES_ONLY"="BUILD_SCAN_ONLY_NOT_ADMITTED"){
+type ProductOperation="BUILD_SCAN_ONLY_NOT_ADMITTED"|"ACQUIRE_DEPENDENCIES_ONLY";
+const publicResultName="backend-build-scan-result.json";
+function operationClassification(operation:ProductOperation){
+ requireInput(operation==="BUILD_SCAN_ONLY_NOT_ADMITTED"||operation==="ACQUIRE_DEPENDENCIES_ONLY","PRODUCT_ARGUMENTS_INVALID");
+ return operation==="ACQUIRE_DEPENDENCIES_ONLY"?"MATERIAL_BUILD_SCAN_ONLY_NOT_PRODUCT":operation;
+}
+export function productInvocation(args:readonly string[]){
+ const operation:ProductOperation|undefined=args.length===0?"BUILD_SCAN_ONLY_NOT_ADMITTED":
+  args.length===1&&args[0]==="--acquire-materials"?"ACQUIRE_DEPENDENCIES_ONLY":undefined;
+ return {operation,refusal:operation?operationClassification(operation)+"_PUBLICATION_REFUSED":"PRODUCT_ARGUMENTS_INVALID"};
+}
+export function productOperationRefusal(operation:ProductOperation,error:unknown){
+ return {contract:"NALANDA_PRODUCT_BUILD_SCAN_RESULT_V1",classification:operationClassification(operation),complete:false,inputDecision:"REFUSED",product:"NOT_BUILT",runtimeAdmission:"EXTERNAL_RUNTIME_BLOCKED",admitted:false,releaseCleared:false,failure:code(error),processes:[]};
+}
+export function productOperationReceipt(operation:ProductOperation,result:object){
+ const classification=operationClassification(operation);
+ // Check the actual JSON that will be published before writing either file.
+ const serialized=JSON.stringify(result),record=JSON.parse(serialized);
+ requireInput(record?.contract==="NALANDA_PRODUCT_BUILD_SCAN_RESULT_V1"&&record.classification===classification,"PRODUCT_OPERATION_RECEIPT_MISMATCH");
+ if(operation==="ACQUIRE_DEPENDENCIES_ONLY")requireInput(record.product==="NOT_BUILT"&&(record.productDecision===undefined||record.productDecision==="NOT_BUILT"),"PRODUCT_OPERATION_RECEIPT_MISMATCH");
+ const bytes=Buffer.from(serialized,"utf8");
+ return {bytes,manifest:{classification,files:[{name:publicResultName,sha256:hashBytes(bytes),bytes:bytes.length}]}};
+}
+export async function productionMain(operation:ProductOperation="BUILD_SCAN_ONLY_NOT_ADMITTED"){
  // This resolver throws before file acquisition, downloads or any child. There
  // is no operational enable flag. Future registration must supply expected
  // identity and subject independently of the private evidence directory.
@@ -167,10 +190,16 @@ export async function productionMain(operation:"BUILD_SCAN_ONLY_NOT_ADMITTED"|"A
  };}
  const acquisition=operation==="ACQUIRE_DEPENDENCIES_ONLY"?verifyAcquisitionPlan(reader(policy.materialsSha256),policy.materialsSha256,input.document,reader):undefined;
  result=await runProductBuildScan(process.cwd(),input,reader,undefined,controller.signal,{directory:authority.custodyDirectory,guard:authority.guard,debianKeyringSha256:policy.debianKeyringSha256,debianSigners:policy.debianSigners},acquisition);
- }catch(error){result={contract:"NALANDA_PRODUCT_BUILD_SCAN_RESULT_V1",classification:"BUILD_SCAN_ONLY_NOT_ADMITTED",complete:false,inputDecision:"REFUSED",product:"NOT_BUILT",runtimeAdmission:"EXTERNAL_RUNTIME_BLOCKED",admitted:false,releaseCleared:false,failure:code(error),processes:[]};}
+ }catch(error){result=productOperationRefusal(operation,error);}
  finally{process.removeListener("SIGINT",abort);process.removeListener("SIGTERM",abort);}
- write(path.resolve("backend-build-scan-result.json"),JSON.stringify(result));
- write(path.resolve("backend-build-scan-public-manifest.json"),JSON.stringify({classification:"BUILD_SCAN_ONLY_NOT_ADMITTED",files:[{name:"backend-build-scan-result.json",sha256:hashBytes(readFileSync("backend-build-scan-result.json")),bytes:readFileSync("backend-build-scan-result.json").length}]}));
+ const {bytes,manifest}=productOperationReceipt(operation,result);
+ write(path.resolve(publicResultName),bytes);
+ requireInput(readFileSync(publicResultName).equals(bytes),"PRODUCT_PUBLIC_RESULT_CHANGED");
+ write(path.resolve("backend-build-scan-public-manifest.json"),JSON.stringify(manifest));
  return result.complete?0:1;
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href)void (async()=>{requireInput(process.argv.length===2||(process.argv.length===3&&process.argv[2]==="--acquire-materials"),"PRODUCT_ARGUMENTS_INVALID");return productionMain(process.argv[2]==="--acquire-materials"?"ACQUIRE_DEPENDENCIES_ONLY":"BUILD_SCAN_ONLY_NOT_ADMITTED");})().then(code=>{process.exitCode=code;}).catch(()=>{console.error("BUILD_SCAN_ONLY_NOT_ADMITTED_PUBLICATION_REFUSED");process.exitCode=1;});
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+ const {operation,refusal}=productInvocation(process.argv.slice(2));
+ void (async()=>{requireInput(operation,"PRODUCT_ARGUMENTS_INVALID");return productionMain(operation);})()
+  .then(code=>{process.exitCode=code;}).catch(()=>{console.error(refusal);process.exitCode=1;});
+}
