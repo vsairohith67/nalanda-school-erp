@@ -10,6 +10,46 @@ const sqliteOnlyFiles = [
   "tests/clean-install-migrations.test.ts"
 ] as const;
 
+describe("Financial contract setup", () => {
+  const readWorkflow = () => readFileSync(
+    path.join(workspace, ".github", "workflows", "student-items-prior-year-concessions.yml"), "utf8",
+  ).replace(/\r\n/g, "\n");
+
+  it("uses the runner's Ubuntu indexes for both financial providers", () => {
+    const workflow = readWorkflow();
+    expect(workflow).toContain("provider: [sqlite, postgresql]");
+    const step = workflow.split("\n      - name: Install genuine document font and PostgreSQL client\n")[1]
+      .split("\n      - ")[0];
+    expect(step).not.toMatch(/^\s*(?:if|continue-on-error):/m);
+    expect(step).toContain("shell: bash\n        run: |\n          set -euo pipefail");
+    expect(step).toContain('ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources\n          test -s "$ubuntu_sources"');
+    expect(step.match(/ubuntu_apt=\(([^)]+)\)/)?.[1].trim().split(/\s+/)).toEqual([
+      "-o", '"Dir::Etc::sourcelist=$ubuntu_sources"', "-o", "Dir::Etc::sourceparts=/dev/null",
+    ]);
+    expect(step.split("\n").filter(line => line.includes("apt-get")).map(line => line.trim())).toEqual([
+      'sudo apt-get "${ubuntu_apt[@]}" -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false update',
+      'sudo apt-get "${ubuntu_apt[@]}" install -y cabextract fontconfig curl postgresql-client',
+    ]);
+  });
+
+  it("keeps genuine fonts, financial tests and required restore evidence in order", () => {
+    const workflow = readWorkflow();
+    const ordered = [
+      "APT::Get::List-Cleanup=false update",
+      "sudo debconf-set-selections",
+      "install -y cabextract fontconfig curl postgresql-client",
+      "sudo -n python3 tests/document-font-bootstrap.test.py",
+      "python3 scripts/bootstrap-document-fonts.py prepare",
+      "pnpm exec tsx scripts/qa-shared-document-fonts.ts",
+      "pnpm exec vitest run tests/student-items-prior-year-concessions.test.ts tests/prior-year-concession-api.test.ts tests/recovery-backup-compatibility.test.ts",
+      "path: tmp/recovery-1c/restore-matrix-${{ matrix.provider }}.json",
+      "if-no-files-found: error",
+      "python3 scripts/bootstrap-document-fonts.py cleanup",
+    ].map(marker => workflow.indexOf(marker));
+    expect(ordered.every((at, i) => at >= 0 && (i === 0 || at > ordered[i - 1]))).toBe(true);
+  });
+});
+
 describe("PostgreSQL application regression partition", () => {
   it("excludes only the four intrinsically SQLite copied-file suites", () => {
     const packageJson = JSON.parse(readFileSync(path.join(workspace, "package.json"), "utf8")) as {
@@ -45,11 +85,13 @@ describe("PostgreSQL application regression partition", () => {
     expect(syntheticSqliteSeed).toContain('randomBytes(24).toString("hex")');
     expect(portabilityAudit).toContain('relative.replaceAll("\\\\", "/") !== outputRelative');
     expect(workflow.match(/Install governed QA utilities and report fonts/g)).toHaveLength(2);
-    expect(workflow.match(/poppler-utils ripgrep ttf-mscorefonts-installer/g)).toHaveLength(2);
+    expect(workflow.match(/poppler-utils ripgrep cabextract fontconfig curl/g)).toHaveLength(2);
+    expect(workflow.match(/python3 scripts\/bootstrap-document-fonts\.py prepare/g)).toHaveLength(2);
+    expect(workflow.match(/pnpm exec tsx scripts\/qa-shared-document-fonts\.ts/g)).toHaveLength(2);
     expect(workflow.match(/REPORT_CARD_FONT_DIR: \/usr\/share\/fonts\/truetype\/msttcorefonts/g)).toHaveLength(2);
     expect(crossProviderJob).toContain("restored_table_count=");
     expect(crossProviderJob).toContain("table_schema='public'");
-    expect(crossProviderJob).toContain('test "$restored_table_count" = "366"');
+    expect(crossProviderJob).toContain('test "$restored_table_count" = "375"');
     for (const source of evidenceWriters) {
       expect(source).toMatch(/mkdirSync\(path\.dirname\(output(?:Path)?\), \{ recursive: true \}\)/);
     }

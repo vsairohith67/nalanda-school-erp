@@ -181,7 +181,7 @@ export async function createNamedUser(client: PrismaClient, actor: IamActor, inp
     }
     for (const entry of overrides) {
       await tx.userPermissionOverride.create({
-        data: { publicKey: randomUUID(), userId: user.id, permission: entry.permission, effect: entry.effect, reason, createdByUserId: actor.user.id, activeKey: `${user.id}:${entry.permission}` }
+        data: { publicKey: randomUUID(), userId: user.id, permission: entry.permission, effect: entry.effect, reason, createdByUserId: actor.user.id, validFrom: now, activeKey: `${user.id}:${entry.permission}` }
       });
     }
     await logUserAction(tx, {
@@ -399,7 +399,7 @@ async function setOverride(client: PrismaClient, actor: IamActor, target: UserTa
     const previous = await tx.userPermissionOverride.findFirst({ where: { userId: target.id, permission, status: "ACTIVE" } });
     const now = new Date();
     if (previous) await tx.userPermissionOverride.update({ where: { id: previous.id }, data: { status: "REVOKED", revokedAt: now, revokedByUserId: actor.user.id, activeKey: null, version: { increment: 1 } } });
-    await tx.userPermissionOverride.create({ data: { publicKey: randomUUID(), userId: target.id, permission, effect, reason, createdByUserId: actor.user.id, validUntil, supersedesId: previous?.id ?? null, activeKey: `${target.id}:${permission}` } });
+    await tx.userPermissionOverride.create({ data: { publicKey: randomUUID(), userId: target.id, permission, effect, reason, createdByUserId: actor.user.id, validFrom: now, validUntil, supersedesId: previous?.id ?? null, activeKey: `${target.id}:${permission}` } });
     await bumpAuthorizationAndRevokeSessions(tx, target.id, "IAM_PERMISSION_OVERRIDE_CHANGED", now);
     await logUserAction(tx, {
       action: "IAM_PERMISSION_OVERRIDE_SET",

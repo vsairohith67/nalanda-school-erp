@@ -1,3 +1,4 @@
+import { draftSaveEvents, type DraftSaveEvent } from "./draft-save-observation";
 import { invoke } from "@tauri-apps/api/core";
 import { Stronghold, Location, Client } from "@tauri-apps/plugin-stronghold";
 
@@ -5,7 +6,7 @@ export type AppProfile = { name: string; origin: string | null; remoteConfigured
 export type CachedEnvelope = { recordId: string; recordType: string; nonce: string; ciphertext: string; aadHash: string; updatedAt: string };
 type UnlockGuardState = { failedAttempts: number; retryAfterSeconds: number };
 type VaultSnapshotState = { path: string; exists: boolean };
-export type DiagnosticEvent = "VAULT_LOCKED" | "AUTHORIZATION_FAILED" | "REFERENCE_REFRESHED" | "REFERENCE_REFRESH_FAILED" | "SYNC_ACCEPTED" | "SYNC_CONFLICT" | "SYNC_REJECTED" | "SYNC_RETRY_LATER" | "DEVICE_REVOKED";
+export type DiagnosticEvent = DraftSaveEvent | "VAULT_LOCKED" | "AUTHORIZATION_FAILED" | "REFERENCE_REFRESHED" | "REFERENCE_REFRESH_FAILED" | "SYNC_ACCEPTED" | "SYNC_CONFLICT" | "SYNC_REJECTED" | "SYNC_RETRY_LATER" | "DEVICE_REVOKED";
 export type DiagnosticExport = { schemaVersion: 1; appVersion: string; platform: string; generatedAtEpoch: number; syncStateCounts: Record<string, number>; safeEvents: Array<{ occurredAtEpoch: number; safeErrorCode: string }> };
 
 const CLIENT_NAME = "nalanda-native";
@@ -14,6 +15,8 @@ const CONTENT_KEY = "native-content-key";
 const SIGNING_SEED = "native-signing-seed";
 const SIGNING_KEY = "native-signing-key";
 const DEVICE_ID_KEY = "native-device-id";
+// The pinned SDK serializes this exact missing-client error; other failures never authorize replacement.
+const CLIENT_NOT_PRESENT = "error loading client data; no data present";
 
 export function isNativeRuntime() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -60,8 +63,20 @@ export async function recordDiagnostic(event: DiagnosticEvent) {
   await invoke("diagnostic_record", { event });
 }
 
+// Observation I/O never delays or authorizes Save. The bounded FIFO only makes
+// the existing opt-in export wait for accepted observation writes to settle.
+let saveObservationTail: Promise<void> = Promise.resolve();
+let pendingSaveObservations = 0;
+export function observeDraftSave(event: DraftSaveEvent): void {
+  if (!isNativeRuntime() || !draftSaveEvents.includes(event) || pendingSaveObservations >= 16) return;
+  pendingSaveObservations++;
+  saveObservationTail = saveObservationTail.then(() => recordDiagnostic(event))
+    .catch(() => undefined).finally(() => { pendingSaveObservations--; });
+}
+
 export async function exportDiagnostics(): Promise<DiagnosticExport> {
   if (!isNativeRuntime()) return { schemaVersion: 1, appVersion: "0.1.0", platform: "browser-preview", generatedAtEpoch: Math.floor(Date.now() / 1000), syncStateCounts: {}, safeEvents: [] };
+  await saveObservationTail;
   return invoke<DiagnosticExport>("diagnostic_export");
 }
 
@@ -70,7 +85,7 @@ export async function nativeRequest(operation: string, body: string | null, head
 }
 
 export class VaultSession {
-  private constructor(private readonly stronghold: Stronghold, private readonly client: Client) {}
+  private constructor(private readonly stronghold: Stronghold, private readonly client: Client, private freshClient = false) {}
 
   static async unlock(pin: string) {
     if (!isNativeRuntime()) return null;
@@ -90,10 +105,12 @@ export class VaultSession {
       return rejected();
     }
     let client: Client;
+    let createdClient = false;
     try {
       client = await stronghold.loadClient(CLIENT_NAME);
-    } catch {
-      if (snapshot.exists) {
+    } catch (error) {
+      const missingClient = error === CLIENT_NOT_PRESENT || (error instanceof Error && error.message === CLIENT_NOT_PRESENT);
+      if (snapshot.exists !== false || !missingClient) {
         let unloaded = true;
         try { await stronghold.unload(); } catch { unloaded = false; }
         if (!unloaded) {
@@ -103,20 +120,31 @@ export class VaultSession {
         return rejected();
       }
       client = await stronghold.createClient(CLIENT_NAME);
+      createdClient = true;
     }
     await invoke("unlock_guard_clear");
-    return new VaultSession(stronghold, client);
+    return new VaultSession(stronghold, client, createdClient);
   }
 
   async initialize() {
+    const canCreate = this.freshClient;
+    this.freshClient = false; // Consume the new-client authority before the first await, including failures.
     const store = this.client.getStore();
-    if (!(await store.get(CONTENT_KEY))) await store.insert(CONTENT_KEY, Array.from(crypto.getRandomValues(new Uint8Array(32))));
+    const content = await store.get(CONTENT_KEY).catch(() => { throw new Error("Encrypted workspace key is unavailable."); });
+    if (!content) {
+      if (!canCreate) throw new Error("Encrypted workspace key is unavailable.");
+      await store.insert(CONTENT_KEY, Array.from(crypto.getRandomValues(new Uint8Array(32))));
+    } else if (content.length !== 32) {
+      throw new Error("Encrypted workspace key is unavailable.");
+    }
     const seedLocation = Location.generic("identity", SIGNING_SEED);
     const keyLocation = Location.generic("identity", SIGNING_KEY);
     try { await this.client.getVault("identity").getEd25519PublicKey(keyLocation); }
     catch {
+      if (!canCreate) throw new Error("Encrypted workspace key is unavailable.");
       await this.client.getVault("identity").generateSLIP10Seed(seedLocation);
-      await this.client.getVault("identity").deriveSLIP10([44, 729, 1], "Seed", seedLocation, keyLocation);
+      // Pinned Ed25519 SLIP10 validates bit31; pass unsigned hardened u32 segments.
+      await this.client.getVault("identity").deriveSLIP10([0x8000002c, 0x800002d9, 0x80000001], "Seed", seedLocation, keyLocation);
     }
     await this.stronghold.save();
   }

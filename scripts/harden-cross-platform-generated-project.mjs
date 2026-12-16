@@ -15,6 +15,122 @@ function filesBelow(directory, name) {
   return result;
 }
 
+// The hosted, no-remote Android job builds a disposable debug APK. Keep the
+// observer out of normal generation, even for local debug builds.
+function withForegroundSignal(activity) {
+  const env = process.env;
+  const hosted = env.GITHUB_ACTIONS === "true" && env.RUNNER_ENVIRONMENT === "github-hosted"
+    && env.RUNNER_OS === "Linux" && env.RUNNER_ARCH === "X64"
+    && env.GITHUB_WORKFLOW === "Cross-platform apps 1A" && env.GITHUB_JOB === "android"
+    && env.NALANDA_NATIVE_PROFILE === "NO_REMOTE_SERVER_CONFIGURED";
+  const secure = "window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)";
+  const registration = `
+    if (android.os.Build.VERSION.SDK_INT == 35 &&
+        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+      val service = getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+      if (service != null) {
+        registerActivityLifecycleCallbacks(NalandaForegroundWindow(window.decorView, service))
+      }
+    }`;
+  const observer = `
+
+// Report the focused window to newly configured accessibility clients. This
+// sends no announcement or view contents and never controls the application.
+@android.annotation.TargetApi(35)
+private class NalandaForegroundWindow(
+  private val decor: android.view.View,
+  private val manager: android.view.accessibility.AccessibilityManager
+) : android.app.Application.ActivityLifecycleCallbacks,
+    android.view.accessibility.AccessibilityManager.AccessibilityServicesStateChangeListener,
+    android.view.ViewTreeObserver.OnWindowFocusChangeListener, Runnable {
+  private var resumed = false
+  private var scheduled = false
+
+  override fun onActivityResumed(activity: android.app.Activity) {
+    if (resumed) return
+    resumed = true
+    manager.addAccessibilityServicesStateChangeListener(this)
+    decor.viewTreeObserver.addOnWindowFocusChangeListener(this)
+    scheduleIfFocused()
+  }
+
+  override fun onAccessibilityServicesStateChanged(service: android.view.accessibility.AccessibilityManager) {
+    if (service === manager) scheduleIfFocused()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    if (hasFocus) scheduleIfFocused() else cancelFrame()
+  }
+
+  private fun scheduleIfFocused() {
+    if (resumed && !scheduled && decor.isAttachedToWindow && decor.hasWindowFocus()) {
+      scheduled = true
+      decor.postOnAnimation(this)
+    }
+  }
+
+  private fun cancelFrame() {
+    if (scheduled) decor.removeCallbacks(this)
+    scheduled = false
+  }
+
+  override fun run() {
+    if (!scheduled) return
+    scheduled = false
+    if (!resumed || !decor.isAttachedToWindow || !decor.hasWindowFocus() ||
+        !decor.isShown || decor.windowVisibility != android.view.View.VISIBLE ||
+        decor.width <= 0 || decor.height <= 0 ||
+        decor.display?.displayId != android.view.Display.DEFAULT_DISPLAY ||
+        !manager.isEnabled) return
+    val event = android.view.accessibility.AccessibilityEvent(
+      android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+    event.setSource(decor)
+    if (event.windowId < 0) return
+    event.packageName = decor.context.packageName
+    event.className = NalandaForegroundWindow::class.java.name
+    try {
+      manager.sendAccessibilityEvent(event)
+    } catch (_: IllegalStateException) {
+      // Accessibility may have been disabled between the check and the send.
+      // No synthetic acknowledgement or retry.
+    }
+  }
+
+  private fun stop() {
+    if (!resumed) return
+    resumed = false
+    cancelFrame()
+    manager.removeAccessibilityServicesStateChangeListener(this)
+    decor.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+  }
+
+  override fun onActivityPaused(activity: android.app.Activity) = stop()
+  override fun onActivityStopped(activity: android.app.Activity) = stop()
+  override fun onActivityDestroyed(activity: android.app.Activity) {
+    stop()
+    activity.unregisterActivityLifecycleCallbacks(this)
+  }
+  override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) {}
+  override fun onActivityStarted(activity: android.app.Activity) {}
+  override fun onActivitySaveInstanceState(activity: android.app.Activity, state: android.os.Bundle) {}
+}
+`;
+  if (activity.includes("NalandaForegroundWindow")) {
+    if (!hosted || !activity.endsWith(observer) || !activity.includes(secure + registration)) {
+      throw new Error("Unexpected Android foreground observer.");
+    }
+    activity = activity.slice(0, -observer.length).replace(secure + registration, secure);
+    if (activity.includes("NalandaForegroundWindow")) throw new Error("Duplicate Android foreground observer.");
+  }
+  if (!hosted) return activity;
+  if (!/^package com\.nalandaps\.erp\s*$/m.test(activity) || activity.split(secure).length !== 2
+      || activity.split("super.onCreate(savedInstanceState)").length !== 2
+      || activity.indexOf(secure) < activity.indexOf("super.onCreate(savedInstanceState)")) {
+    throw new Error("Unrecognized Android foreground lifecycle.");
+  }
+  return activity.replace(secure, secure + registration) + observer;
+}
+
 if (platform === "android") {
   const manifest = join(generatedRoot, "android", "app", "src", "main", "AndroidManifest.xml");
   if (!existsSync(manifest)) throw new Error("Generated Android manifest was not found.");
@@ -44,7 +160,7 @@ if (platform === "android") {
     }
   }
   if (!activity.includes("WindowManager.LayoutParams.FLAG_SECURE")) throw new Error("Android sensitive-screen protection was not applied.");
-  writeFileSync(activities[0], activity);
+  writeFileSync(activities[0], withForegroundSignal(activity));
 } else if (platform === "ios") {
   const candidates = filesBelow(join(generatedRoot, "apple"), "Info.plist");
   if (candidates.length < 1) throw new Error("Generated iOS Info.plist was not found.");
