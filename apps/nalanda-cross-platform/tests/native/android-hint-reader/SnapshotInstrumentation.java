@@ -27,6 +27,7 @@ import org.xmlpull.v1.XmlSerializer;
 /** Test-only public Android accessibility reader; never runs in the ERP process. */
 public final class SnapshotInstrumentation extends Instrumentation implements UiAutomation.OnAccessibilityEventListener, Runnable {
     private static final String PRODUCT = "com.nalandaps.erp";
+    private static final String FOREGROUND = PRODUCT + ".NalandaForegroundWindow";
     private static final String PROTOCOL = "NPS_NATIVE_HINT_TREE_V1";
     private static final int LIMIT = 65536;
     private static final String IME_PROTOCOL = "NPS_NATIVE_DRAFT_IME_V1";
@@ -74,9 +75,12 @@ public final class SnapshotInstrumentation extends Instrumentation implements Ui
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-            // Observe delivery time only during the ordinary tree request.
+            // Only tree captures arm a fresh foreground signal. The IME path stays separate.
             if (!imeRequest) automation.setOnAccessibilityEventListener(this);
             try {
+                if (!imeRequest) {
+                    synchronized (deliveryLock) { armedAt = SystemClock.uptimeMillis(); }
+                }
                 automation.setServiceInfo(info);
                 captureGuard = "IDLE_READINESS";
                 long configuredAt = SystemClock.uptimeMillis();
@@ -150,12 +154,28 @@ public final class SnapshotInstrumentation extends Instrumentation implements Ui
         }
     }
 
-    // UiAutomation tracks event creation time. A delayed callback can carry a
-    // timestamp older than the current service configuration. Use local uptime
-    // only. No event contents or identity are read, retained or forwarded.
-    @Override public void onAccessibilityEvent(AccessibilityEvent ignored) {
+    // Same process-local clock as AccessibilityManager.sendAccessibilityEvent.
+    // No event, text or node is retained. The event can only delay the existing
+    // inventory, never stand in for foreground or package ownership.
+    private long armedAt = -1;
+    private int signalId = -1;
+    private boolean signalConflict;
+
+    @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         synchronized (deliveryLock) {
             deliveredAt = SystemClock.uptimeMillis();
+            if (armedAt >= 0 && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && PRODUCT.equals(event.getPackageName())
+                    && FOREGROUND.equals(event.getClassName())
+                    && event.getEventTime() > armedAt && event.getEventTime() <= deliveredAt) {
+                int id = event.getWindowId();
+                if (event.getDisplayId() != Display.DEFAULT_DISPLAY || id < 0
+                        || (signalId >= 0 && id != signalId)) {
+                    signalConflict = true;
+                } else {
+                    signalId = id;
+                }
+            }
             deliveryLock.notifyAll();
         }
     }
@@ -178,10 +198,16 @@ public final class SnapshotInstrumentation extends Instrumentation implements Ui
             for (;;) {
                 long now = SystemClock.uptimeMillis();
                 long remaining = 10000 - (now - configuredAt);
+                captureGuard = "TREE_SIGNAL_CONFLICT";
+                require(!signalConflict);
+                captureGuard = signalId < 0 ? "TREE_SIGNAL_MISSING" : "IDLE_READINESS";
                 require(remaining > 0);
                 long quietAt = Math.max(configuredAt, deliveredAt) + 1000;
-                if (fencedAt >= quietAt) return;
-                if (fencePending) {
+                if (signalId >= 0 && fencedAt >= quietAt) {
+                    armedAt = -1;
+                    return;
+                }
+                if (signalId < 0 || fencePending) {
                     deliveryLock.wait(remaining);
                 } else if (now < quietAt) {
                     deliveryLock.wait(Math.min(remaining, quietAt - now));
@@ -215,6 +241,8 @@ public final class SnapshotInstrumentation extends Instrumentation implements Ui
             }
             captureGuard = "TREE_WINDOW_MISSING";
             require(selected != null);
+            captureGuard = "TREE_SIGNAL_MISMATCH";
+            require(signalId == selected.getId());
             windowId = selected.getId();
             captureGuard = "ROOT_LOOKUP";
             // Do not prefetch children before binding package and current window.

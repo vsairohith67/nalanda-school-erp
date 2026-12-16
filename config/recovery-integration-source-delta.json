@@ -5910,6 +5910,31 @@
       "reconciliation": "RECOVERY_RECONCILIATION_REQUIRES_INDEPENDENT_REVIEW"
     },
     {
+      "path": "scripts/harden-cross-platform-generated-project.mjs",
+      "baseSha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485",
+      "historicalSha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485",
+      "sources": [
+        {
+          "head": "5bf70e4c4be07b706224debe01a27c54fd0af096",
+          "sha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485"
+        },
+        {
+          "head": "67c504be6230f763663cf19faf50d9bc46dc6902",
+          "sha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485"
+        },
+        {
+          "head": "d784262ccc78ae431a72a3934ced45198e4bfb4c",
+          "sha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485"
+        },
+        {
+          "head": "05e6b5c6021d57f6081f2df692a8d29dd9e784f9",
+          "sha256": "024f95ae1fccb083f6a8e2ab6fd7463fa13b98530c89417988daf0995af89485"
+        }
+      ],
+      "currentSha256": "7c1e1caae109fe2657157974b2eabead301c27166bdac3a16a2fe73ad772e231",
+      "reconciliation": "RECOVERY_RECONCILIATION_REQUIRES_INDEPENDENT_REVIEW"
+    },
+    {
       "path": "scripts/laptop-lab/.gitignore",
       "baseSha256": null,
       "historicalSha256": null,

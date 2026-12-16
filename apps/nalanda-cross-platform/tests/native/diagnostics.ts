@@ -336,7 +336,7 @@ export function appleScenarioMarkers(stdout: Buffer, stderr: Buffer, processPass
 // process verdict or a cause replacement, and never expose raw messages/paths.
 export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:PublicSource,processPassed:boolean) {
   type Diagnostic={category:string;context:"A-clean-launch"|"UNKNOWN";state:"LOCKED"|"NO_REMOTE_PROFILE"|"VERSION"|"UNKNOWN";sourceBound:boolean};
-  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,welcomeWaitResult:"UNKNOWN" as const,welcomeReturnEvidence:"UNKNOWN" as const,sourceAssertionPresence:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
+  const empty=(status:string)=>({stage:"ios-real-ui-journey" as const,status,ordering:"SINGLE_STREAM_OR_NONE",scenarioObservation:"UNKNOWN",lastCleanLaunchStep:"UNKNOWN" as const,welcomeWaitResult:"UNKNOWN" as const,welcomeIssueType:"UNKNOWN" as const,welcomeReturnEvidence:"UNKNOWN" as const,sourceAssertionPresence:"UNKNOWN" as const,protocolStatus:"NOT_EVALUATED",stdout:{firstKnownDiagnostic:null as Diagnostic|null},stderr:{firstKnownDiagnostic:null as Diagnostic|null}});
   if(processPassed)return empty("NOT_APPLICABLE_PROCESS_PASSED");
   if(stdout.length+stderr.length>64*1024*1024)return empty("UNAVAILABLE_OUTPUT_LIMIT");
   if(source.relativePath!==swiftSource || !Number.isSafeInteger(source.lineCount) || source.lineCount<1 || source.lineCount>10000 || !/^(?:\/|[A-Za-z]:[\\/])/.test(source.absolutePath) || /[\r\n]/.test(source.absolutePath))return empty("UNKNOWN_SOURCE_BINDING");
@@ -353,6 +353,9 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   let count=0,invalid=false,closed=false;
   // A returned Boolean is independent of the first framework message and case verdict.
   const welcome={value:"UNKNOWN" as "UNKNOWN"|"FOUND"|"NOT_FOUND",invalid:false,lockedFailure:false,laterFailure:false};
+  // A hint from the test callback is neither a returned Boolean nor the child verdict.
+  type WelcomeIssue="ASSERTION"|"SYSTEM"|"THROWN_ERROR"|"UNCAUGHT_EXCEPTION"|"UNKNOWN";
+  const issue:{kind:WelcomeIssue;invalid:boolean}={kind:"UNKNOWN",invalid:false};
   const sourceMessage=(raw:string)=>{
     const at=/^(.+?):([0-9]+):(?:[0-9]+:)?\s*error:\s*-\[NativeJourney\.NativeJourney testNoRemoteJourney\] : (.*)$/.exec(raw);
     return at && at[1]===source.absolutePath && Number(at[2])>=1 && Number(at[2])<=source.lineCount?at[3]:null;
@@ -361,9 +364,24 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   const parse=(stream:Buffer)=>{
     const lines=stream.toString("utf8").split(/\r?\n/);
     if(scenarioObservation==="A-clean-launch"){
-      let active=false;
+      let active=false,began=false,started=false;
       for(const line of lines){
-        if(line==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch")active=true;
+        if(line==="NALANDA_NATIVE_SCENARIO:BEGIN:A-clean-launch"){active=true;began=true;}
+        // Only an optional same-stream case start may precede this one failed case.
+        if(line.includes("Test Case '") && !failedCase.test(frameworkLine(line))){
+          if(!began && !started && frameworkLine(line)==="Test Case '-[NativeJourney.NativeJourney testNoRemoteJourney]' started.")started=true;
+          else issue.invalid=true;
+        }
+        if(line.includes("NALANDA_NATIVE_A_WELCOME_ISSUE")){
+          if(!active || closed || count!==2 || issue.kind!=="UNKNOWN")issue.invalid=true;
+          else switch(line){
+            case "NALANDA_NATIVE_A_WELCOME_ISSUE:ASSERTION":issue.kind="ASSERTION";break;
+            case "NALANDA_NATIVE_A_WELCOME_ISSUE:SYSTEM":issue.kind="SYSTEM";break;
+            case "NALANDA_NATIVE_A_WELCOME_ISSUE:THROWN_ERROR":issue.kind="THROWN_ERROR";break;
+            case "NALANDA_NATIVE_A_WELCOME_ISSUE:UNCAUGHT_EXCEPTION":issue.kind="UNCAUGHT_EXCEPTION";break;
+            default:issue.invalid=true;
+          }
+        }
         // A contradictory source assertion can be masked by the first framework message.
         // Either stream may veto a result. Only one ordered stream can supply it.
         if(line.includes(statePrefix)){
@@ -386,6 +404,7 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
           closed=true; active=false;
         }
       }
+      if(started && !began)issue.invalid=true;
     }
     let activeA=false;
     for(const raw of lines) {
@@ -424,7 +443,9 @@ export function appleJourneyDiagnostic(stdout:Buffer,stderr:Buffer,source:Public
   const sourceAssertionPresence=!eligible ? "UNKNOWN" :
     welcome.lockedFailure ? (welcome.laterFailure ? "BOTH" : "LOCKED_ONLY") :
     welcome.laterFailure ? "LATER_ONLY" : "NONE_OBSERVED";
-  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,welcomeWaitResult,welcomeReturnEvidence,sourceAssertionPresence,protocolStatus:protocol.status,stdout:out,stderr:err};
+  const welcomeIssueType=eligible && count===2 && !issue.invalid &&
+    welcomeReturnEvidence==="NO_RETURN_MARKER" && sourceAssertionPresence==="NONE_OBSERVED" ? issue.kind : "UNKNOWN";
+  return {stage:"ios-real-ui-journey" as const,status:out.firstKnownDiagnostic||err.firstKnownDiagnostic?"OBSERVED_FIXED_MARKER":"UNKNOWN",ordering:out.firstKnownDiagnostic&&err.firstKnownDiagnostic?"PER_STREAM_ONLY":"SINGLE_STREAM_OR_NONE",scenarioObservation,lastCleanLaunchStep,welcomeWaitResult,welcomeIssueType,welcomeReturnEvidence,sourceAssertionPresence,protocolStatus:protocol.status,stdout:out,stderr:err};
 }
 export function nativeIdentity(input: {source: string; tree: string; packageHash: string; run: string|undefined; attempt: string|undefined}) {
   const sha = (v: string, n: number) => new RegExp(`^[a-f0-9]{${n}}$`).test(v) ? v : null;

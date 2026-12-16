@@ -61,7 +61,7 @@ function privateFree(s: ReturnType<typeof fixture>) {
 }
 
 it("HINT-GUARD projects only known request-bound native refusal categories", () => {
-  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION", "REQUEST_MODE", "ROOT_LOOKUP", "ROOT_MISSING", "ROOT_PACKAGE_LOOKUP", "ROOT_PACKAGE_MISSING", "ROOT_PACKAGE_COMPARISON", "ROOT_PACKAGE_MISMATCH", "IME_WINDOWS", "IME_WINDOW_SCOPE", "IME_APP_AUTHORITY", "IME_OTHER_WINDOW", "IME_AMBIGUOUS", "TREE_WINDOW_LIST", "TREE_WINDOW_SCOPE", "TREE_WINDOW_FOCUS", "TREE_WINDOW_MISSING", "TREE_WINDOW_REFRESH"];
+  const expected = ["NONCE", "AUTOMATION", "SERVICE_INFO", "SERVICE_CONFIGURATION", "IDLE_READINESS", "ROOT_OWNERSHIP", "WINDOW_OWNERSHIP", "DISPLAY_REGION", "ROOT_VISIBILITY", "NODE_TREE", "SERIALIZATION", "REQUEST_MODE", "ROOT_LOOKUP", "ROOT_MISSING", "ROOT_PACKAGE_LOOKUP", "ROOT_PACKAGE_MISSING", "ROOT_PACKAGE_COMPARISON", "ROOT_PACKAGE_MISMATCH", "IME_WINDOWS", "IME_WINDOW_SCOPE", "IME_APP_AUTHORITY", "IME_OTHER_WINDOW", "IME_AMBIGUOUS", "TREE_WINDOW_LIST", "TREE_WINDOW_SCOPE", "TREE_WINDOW_FOCUS", "TREE_WINDOW_MISSING", "TREE_WINDOW_REFRESH", "TREE_SIGNAL_MISSING", "TREE_SIGNAL_CONFLICT", "TREE_SIGNAL_MISMATCH"];
   expect([...nativeHintGuards]).toEqual(expected);
   for (const guard of expected) expect(projectNativeHintRefusal(refusedFrame(guard), nonce)).toBe(guard);
 });
@@ -391,12 +391,69 @@ it("DELIVERED-IDLE shares the original platform budget and ends before one root 
   expect(java.match(/\.setOnAccessibilityEventListener\(/g)).toHaveLength(2);
   expect(java.match(/awaitDeliveredIdle\(configuredAt\)/g)).toHaveLength(1);
 });
-it("DELIVERED-IDLE ignores every event field and schedules only the existing helper instance",()=>{
+it("FOREGROUND requires a fresh product window from the private notifier before one inventory",()=>{
+  const java=rootSource();
+  expect(java).toContain('private static final String FOREGROUND = PRODUCT + ".NalandaForegroundWindow";');
+  const capture=java.slice(java.indexOf("public void onStart()"),java.indexOf("private long armedAt"));
+  inOrder(capture,[
+    "if (!imeRequest) automation.setOnAccessibilityEventListener(this);",
+    "if (!imeRequest) {","synchronized (deliveryLock) { armedAt = SystemClock.uptimeMillis(); }",
+    "automation.setServiceInfo(info);","automation.waitForIdle(1000, 10000);",
+    "if (!imeRequest) awaitDeliveredIdle(configuredAt);","finally {",
+    "automation.setOnAccessibilityEventListener(null);","if (imeRequest) {","draftIme(automation);","return;",
+    "root = foregroundRoot(automation);","requireProductRoot(root);",
+  ]);
+  const check=java.slice(java.indexOf("private AccessibilityNodeInfo foregroundRoot("),java.indexOf("private void requireProductRoot("));
+  inOrder(check,['captureGuard = "TREE_WINDOW_MISSING";',"require(selected != null);",
+    'captureGuard = "TREE_SIGNAL_MISMATCH";',"require(signalId == selected.getId());",
+    "windowId = selected.getId();","return selected.getRoot(0);"]);
+  expect(java.match(/signalId = id;/g)).toHaveLength(1);
+  expect(java.match(/armedAt = SystemClock/g)).toHaveLength(1);
+  expect(java).not.toMatch(/put(?:Int|String)\("nps_(?:window|foreground|signal|event)/);
+});
+
+it("FOREGROUND retains the exact delivery clock and checks only fixed event metadata",()=>{
+  const java=rootSource();
+  const callback=java.slice(java.indexOf("private long armedAt"),java.indexOf("// This marker runs"));
+  // An ordinary event or a stale, tied, future, wrong-package or wrong-class
+  // notification must never satisfy readiness. The first eligible id is sticky.
+  expect(callback.replace(/\s+/g," ").trim()).toBe(`private long armedAt = -1;
+    private int signalId = -1;
+    private boolean signalConflict;
+    @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+      synchronized (deliveryLock) {
+        deliveredAt = SystemClock.uptimeMillis();
+        if (armedAt >= 0 && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && PRODUCT.equals(event.getPackageName()) && FOREGROUND.equals(event.getClassName())
+            && event.getEventTime() > armedAt && event.getEventTime() <= deliveredAt) {
+          int id = event.getWindowId();
+          if (event.getDisplayId() != Display.DEFAULT_DISPLAY || id < 0
+              || (signalId >= 0 && id != signalId)) {
+            signalConflict = true;
+          } else {
+            signalId = id;
+          }
+        }
+        deliveryLock.notifyAll();
+      }
+    }`.replace(/\s+/g," "));
+  expect(callback).not.toMatch(/getText|getSource|getContentDescription|getParcelableData|getRecord|obtain\(|putString|Log\.|toString\(/);
+});
+
+it("FOREGROUND refuses metadata and unknown extensions in signal failure frames",()=>{
+  for(const name of ["window","event","package","time","class","payload"]){
+    const frame=refusedFrame("TREE_SIGNAL_MISSING").replace("INSTRUMENTATION_CODE: 0",
+      `INSTRUMENTATION_RESULT: nps_${name}=${canary}\nINSTRUMENTATION_CODE: 0`);
+    expect(projectNativeHintRefusal(frame,nonce)).toBeNull();
+    expect(()=>parseHintBundle(frame,nonce)).toThrow(refusal);
+  }
+  expect(projectNativeHintRefusal(refusedFrame("TREE_SIGNAL_READY"),nonce)).toBeNull();
+  expect(projectNativeHintRefusal(refusedFrame("TREE_SIGNAL_CONFLICT"),"1".repeat(32))).toBeNull();
+});
+
+it("DELIVERED-IDLE schedules only the existing helper instance on the callback queue",()=>{
   const java=rootSource();
   expect(java).toContain("extends Instrumentation implements UiAutomation.OnAccessibilityEventListener, Runnable");
-  const callback=java.slice(java.indexOf("@Override public void onAccessibilityEvent("),java.indexOf("@Override public void run()"));
-  const block=callback.slice(0,callback.indexOf("\n    }")+6);
-  expect(block.replace(/\s+/g," ").trim()).toBe("@Override public void onAccessibilityEvent(AccessibilityEvent ignored) { synchronized (deliveryLock) { deliveredAt = SystemClock.uptimeMillis(); deliveryLock.notifyAll(); } }");
   const ready=java.slice(java.indexOf("@Override public void run()"),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
   inOrder(ready,[
     "synchronized (deliveryLock)","fencedAt = SystemClock.uptimeMillis();","fencePending = false;","deliveryLock.notifyAll();",
@@ -410,9 +467,10 @@ it("DELIVERED-IDLE requires a queue marker after both configuration and the most
   const ready=java.slice(java.indexOf("private void awaitDeliveredIdle("),java.indexOf("private AccessibilityNodeInfo foregroundRoot("));
   inOrder(ready,[
     "synchronized (deliveryLock)","for (;;)","long now = SystemClock.uptimeMillis();",
-    "long remaining = 10000 - (now - configuredAt);","require(remaining > 0);",
-    "long quietAt = Math.max(configuredAt, deliveredAt) + 1000;","if (fencedAt >= quietAt) return;",
-    "if (fencePending)","deliveryLock.wait(remaining);","else if (now < quietAt)",
+    "long remaining = 10000 - (now - configuredAt);",'captureGuard = "TREE_SIGNAL_CONFLICT";',"require(!signalConflict);",
+    'captureGuard = signalId < 0 ? "TREE_SIGNAL_MISSING" : "IDLE_READINESS";',"require(remaining > 0);",
+    "long quietAt = Math.max(configuredAt, deliveredAt) + 1000;","if (signalId >= 0 && fencedAt >= quietAt) {","armedAt = -1;","return;",
+    "if (signalId < 0 || fencePending)","deliveryLock.wait(remaining);","else if (now < quietAt)",
     "deliveryLock.wait(Math.min(remaining, quietAt - now));","else {","fencePending = true;","require(handler.post(this));",
   ]);
   expect(ready.match(/\breturn\b/g)).toHaveLength(1);
@@ -431,7 +489,7 @@ it("DELIVERED-IDLE fails before evaluating a locked screen or issuing any input 
   expect(unexpected).not.toHaveBeenCalled();privateFree(s);
 },5000);
 it("ROOT-READY stops A on window authority refusal with no retry key or private output",async()=>{
-  for(const tag of ["TREE_WINDOW_LIST","TREE_WINDOW_SCOPE","TREE_WINDOW_FOCUS","TREE_WINDOW_MISSING","ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_MISMATCH","TREE_WINDOW_REFRESH","WINDOW_OWNERSHIP","ROOT_VISIBILITY"]){
+  for(const tag of ["TREE_WINDOW_LIST","TREE_WINDOW_SCOPE","TREE_WINDOW_FOCUS","TREE_WINDOW_MISSING","ROOT_LOOKUP","ROOT_MISSING","ROOT_PACKAGE_MISMATCH","TREE_WINDOW_REFRESH","WINDOW_OWNERSHIP","ROOT_VISIBILITY","TREE_SIGNAL_MISSING","TREE_SIGNAL_CONFLICT","TREE_SIGNAL_MISMATCH"]){
     const s=fixture({instrument:request=>refusedFrame(tag,request)});
     const a=new Android("synthetic-adb","emulator-5580",process.cwd());
     a.captureTreeUsing(()=>s.reader.capture());a.beginScenario();

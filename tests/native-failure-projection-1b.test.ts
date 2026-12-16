@@ -783,6 +783,126 @@ it("A-WELCOME keeps the full Swift query assertion and emits only at the clean l
  expect(swift).toContain("continueAfterFailure = false");
 });
 
+
+// First same-thread Welcome issue only. A missing callback or return remains unknown.
+const issuePrefix="NALANDA_NATIVE_A_WELCOME_ISSUE:";
+const systemIssue=issuePrefix+"SYSTEM";
+const aStart="Test Case '-[NativeJourney.NativeJourney testNoRemoteJourney]' started.";
+const issueTrace=(...markers:string[])=>[...welcomePrefix,...markers,aFailed].join("\n");
+it("A-ISSUE permits only the four literal callback kinds on one failed case",()=>{
+ for(const kind of ["SYSTEM","ASSERTION","THROWN_ERROR","UNCAUGHT_EXCEPTION"]){
+  const trace=[aStart,...welcomePrefix,issuePrefix+kind,aFailed].join("\r\n");
+  for(const actual of [journeyDiagnostic(trace),journeyDiagnostic("",trace)]){
+   expect(actual).toMatchObject({status:"OBSERVED_FIXED_MARKER",protocolStatus:"OBSERVED",scenarioObservation:"A-clean-launch",lastCleanLaunchStep:"WELCOME",welcomeIssueType:kind,welcomeWaitResult:"UNKNOWN",welcomeReturnEvidence:"NO_RETURN_MARKER",sourceAssertionPresence:"NONE_OBSERVED"});
+   excluded(actual);
+  }
+ }
+});
+it("A-ISSUE never derives a callback from a domain or an absent return",()=>{
+ const masked="Error Domain=XCTestErrorDomain Code=1 UserInfo="+secret;
+ const absent=journeyDiagnostic(issueTrace(masked));
+ const observed=journeyDiagnostic(issueTrace(masked,systemIssue));
+ expect(absent.welcomeIssueType).toBe("UNKNOWN");
+ expect(observed.welcomeIssueType).toBe("SYSTEM");
+ expect(observed.stdout.firstKnownDiagnostic?.category).toBe("FRAMEWORK_XCTEST_ERROR");
+ expect({...observed,welcomeIssueType:"UNKNOWN"}).toEqual(absent);
+ excluded(observed);
+});
+it("A-ISSUE rejects unknown decorated duplicated and private markers",()=>{
+ for(const bad of [issuePrefix,issuePrefix+"NONE",issuePrefix+"system",issuePrefix+"1",systemIssue+" "+secret,pin+systemIssue,issuePrefix+hostPath,systemIssue+"\0",issuePrefix+"toString"]){
+  for(const trace of [issueTrace(bad),issueTrace(systemIssue,bad),issueTrace(bad,systemIssue)]){
+   const actual=journeyDiagnostic(trace);expect(actual.welcomeIssueType).toBe("UNKNOWN");excluded(actual);
+  }
+ }
+ for(const next of [systemIssue,issuePrefix+"ASSERTION"])expect(journeyDiagnostic(issueTrace(systemIssue,next)).welcomeIssueType).toBe("UNKNOWN");
+});
+it("A-ISSUE refuses misplaced incomplete and later step evidence",()=>{
+ for(const rows of [
+  [systemIssue,...welcomePrefix,aFailed],[aBegin,aEntry("LAUNCH"),systemIssue,aEntry("WELCOME"),aFailed],
+  [aBegin,aEntry("WELCOME"),systemIssue,aFailed],[...welcomePrefix,systemIssue],[...welcomePrefix,aFailed,systemIssue],
+  [...welcomePrefix,systemIssue,aEntry("ABSENCE"),aFailed],[...welcomePrefix,aEntry("ABSENCE"),systemIssue,aFailed],
+  [...welcomePrefix,systemIssue,"NALANDA_NATIVE_SCENARIO:PASS:A-clean-launch","NALANDA_NATIVE_SCENARIO:BEGIN:B-invalid-pin",aFailed],
+ ])expect(journeyDiagnostic(rows.join("\n")).welcomeIssueType).toBe("UNKNOWN");
+});
+it("A-ISSUE rejects case replacement or contradictory case boundaries",()=>{
+ const foreign=aFailed.replace("testNoRemoteJourney","testOther");
+ for(const trace of [issueTrace(systemIssue,foreign),issueTrace(aStart,systemIssue),issueTrace(systemIssue,aFailed.replace("failed","passed")),
+  issueTrace(systemIssue,aFailed),[aStart,aStart,issueTrace(systemIssue)].join("\n"),issueTrace(systemIssue)+"\n"+foreign]){
+  expect(journeyDiagnostic(trace).welcomeIssueType).toBe("UNKNOWN");
+ }
+});
+it("A-ISSUE never joins or silently ignores mixed stream callback evidence",()=>{
+ for(const [out,err] of [
+  [issueTrace(),systemIssue],[[...welcomePrefix,systemIssue].join("\n"),aFailed],[issueTrace(systemIssue),systemIssue],
+  [issueTrace(systemIssue),issuePrefix+secret],[issueTrace(systemIssue),aStart],[issueTrace(systemIssue),aFailed],
+  [issueTrace(systemIssue),welcomeFound],[issueTrace(systemIssue),aEntry("ABSENCE")],
+ ] as const){
+  for(const actual of [journeyDiagnostic(out,err),journeyDiagnostic(err,out)]){
+   expect(actual.welcomeIssueType).toBe("UNKNOWN");excluded(actual);
+  }
+ }
+});
+it("A-ISSUE keeps the original Boolean or rejection authoritative",()=>{
+ for(const [marker,expected] of [[welcomeFound,"FOUND"],[welcomeMiss,"NOT_FOUND"]] as const){
+  for(const trace of [issueTrace(systemIssue,marker),issueTrace(marker,systemIssue)]){
+   expect(journeyDiagnostic(trace)).toMatchObject({welcomeIssueType:"UNKNOWN",welcomeWaitResult:expected,welcomeReturnEvidence:"ACCEPTED"});
+  }
+ }
+ expect(journeyDiagnostic(issueTrace(systemIssue,welcomeMiss+secret))).toMatchObject({welcomeIssueType:"UNKNOWN",welcomeReturnEvidence:"REJECTED"});
+});
+it("A-ISSUE respects masked source evidence on either stream",()=>{
+ for(const state of ["Welcome back","NO REMOTE SERVER CONFIGURED","App 0.1.0"]){
+  const exact=swiftAssertion("XCTAssertTrue failed - Expected native state: "+state);
+  const first="Error Domain=XCTestErrorDomain Code=1 UserInfo="+secret;
+  for(const actual of [journeyDiagnostic(issueTrace(first,systemIssue,exact)),journeyDiagnostic(issueTrace(systemIssue),first+"\n"+exact)]){
+   expect(actual.welcomeIssueType).toBe("UNKNOWN");
+   expect(actual.sourceAssertionPresence).toBe(state==="Welcome back"?"LOCKED_ONLY":"LATER_ONLY");excluded(actual);
+  }
+ }
+});
+it("A-ISSUE stays unknown on passed processes invalid binding and oversize",()=>{
+ const trace=issueTrace(systemIssue);
+ const over={length:64*1024*1024+1,toString:()=>{throw Error("UNBOUNDED_DECODE");}} as unknown as Buffer;
+ for(const actual of [journeyDiagnostic(trace,"",true),journeyDiagnostic(trace,"",false,{...source,lineCount:0}),appleJourneyDiagnostic(over,Buffer.alloc(0),source,false)]){
+  expect(actual.welcomeIssueType).toBe("UNKNOWN");expect(actual.welcomeWaitResult).toBe("UNKNOWN");excluded(actual);
+ }
+});
+it("A-ISSUE stays local to the recorded failed UI process and keeps its verdict",()=>{
+ const output=path.join(root,"welcome-issue-only");mkdirSync(output);
+ const recorder=processRecorder(output,source);
+ const record={...observation("ios-real-ui-journey"),exit:65,stdout:streams(issueTrace(systemIssue)),stderr:streams(secret+" "+pin)};
+ recorder.observe(record);
+ const actual=recorder.journeyDiagnostic(record.stage);
+ expect(actual).toMatchObject({welcomeIssueType:"SYSTEM",welcomeWaitResult:"UNKNOWN"});
+ expect(actual?.stdout.firstKnownDiagnostic?.category).toBe("XCTEST_CASE_FAILED_MARKER");excluded(actual);
+ expect(recorder.failure()).toEqual({stage:record.stage,cause:"CHILD_EXIT_FAILED"});
+ expect(recorder.journey(record.stage)?.scenarios).toEqual([{scenario:"A-clean-launch",assertion:"NOT_COMPLETED"}]);
+ const second=processRecorder(path.join(root,"unused-profile"),source);
+ expect(second.journeyDiagnostic(record.stage)).toBeUndefined();
+ expect(recorder.journeyDiagnostic("ios-build-ui-runner")).toBeUndefined();
+});
+it("A-ISSUE disarms before forwarding exactly once without reading details",()=>{
+ const swift=readFileSync(swiftSource,"utf8");
+ const observer=swift.slice(swift.indexOf("override func record("),swift.indexOf("func text("));
+ expect(observer).toContain("if exchangeWelcomeThread(nil) === Thread.current {");
+ expect(observer.match(/issue\.\w+/g)).toEqual(["issue.type"]);
+ expect(observer.match(/print\(.+\)/g)).toEqual(["ASSERTION","SYSTEM","THROWN_ERROR","UNCAUGHT_EXCEPTION"].map(kind=>'print("'+issuePrefix+kind+'")'));
+ expect(observer).toMatch(/default: break\s*\}\s*\}\s*super\.record\(issue\)\s*\}\s*$/);
+ expect(swift.match(/super\.record\(/g)).toHaveLength(1);
+ expect(observer).not.toMatch(/\b(?:return|throw|continueAfterFailure|defer|debugPrint|NSLog)\b/);
+ expect(swift).toContain("private let welcomeLock = NSLock()");
+ expect(swift).toMatch(/welcomeLock\.lock\(\)\s*defer \{ welcomeLock\.unlock\(\) \}\s*let previous = welcomeThread\s*welcomeThread = next\s*return previous/);
+});
+it("A-ISSUE arms only inside the existing Welcome lookup and clears on return",()=>{
+ const swift=readFileSync(swiftSource,"utf8");
+ const helper=swift.slice(swift.indexOf("func require("),swift.indexOf("func tap("));
+ expect(swift).toMatch(/app\.launch\(\)\s*print\("NALANDA_NATIVE_A_STEP:WELCOME"\)\s*locked\(observeCleanLaunch: true\)/);
+ expect(swift.match(/exchangeWelcomeThread\(Thread\.current\)/g)).toHaveLength(1);
+ expect(helper).toMatch(/let watch = observeWelcome && value == "Welcome back"\s*if watch \{ exchangeWelcomeThread\(Thread\.current\) \}\s*defer \{ if watch \{ exchangeWelcomeThread\(nil\) \} \}\s*let found = text\(value\)\.waitForExistence\(timeout: 30\)\s*return found\s*\}\s*let found = waitForText\(\)/);
+ expect(helper.indexOf("let found = waitForText()")).toBeLessThan(helper.indexOf("print(found"));
+ expect(swift).toContain("continueAfterFailure = false");
+});
+
 // A marker's validity and the presence of exact source messages are independent.
 it("A-EVIDENCE separates a missing return marker from a recorded false",()=>{
  const absent=journeyDiagnostic([...welcomePrefix,aFailed].join("\n"));

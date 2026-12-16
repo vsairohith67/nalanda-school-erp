@@ -407,6 +407,99 @@ class MainActivity : TauriActivity() {
     }
   });
 
+  describe("FOREGROUND generated lifecycle", () => {
+    const allowed = {
+      GITHUB_ACTIONS:"true", RUNNER_ENVIRONMENT:"github-hosted", RUNNER_OS:"Linux", RUNNER_ARCH:"X64",
+      GITHUB_WORKFLOW:"Cross-platform apps 1A", GITHUB_JOB:"android", NALANDA_NATIVE_PROFILE:"NO_REMOTE_SERVER_CONFIGURED",
+    };
+    const primary = `package com.nalandaps.erp
+import android.os.Bundle
+import androidx.activity.enableEdgeToEdge
+class MainActivity : TauriActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+  }
+}
+`;
+    function withActivity(body:string,check:(invoke:(overrides?:Record<string,string>)=>number|null,result:()=>string)=>void){
+      const dir=mkdtempSync(path.join(tmpdir(),"nalanda-window-"));
+      const main=path.join(dir,"android","app","src","main");
+      const file=path.join(main,"java","com","nalandaps","erp","MainActivity.kt");
+      try {
+        mkdirSync(path.dirname(file),{recursive:true});
+        writeFileSync(path.join(main,"AndroidManifest.xml"),"<manifest><application></application></manifest>");
+        writeFileSync(file,body);
+        const invoke=(overrides:Record<string,string>={})=>spawnSync(process.execPath,
+          [path.join(root,"scripts/harden-cross-platform-generated-project.mjs"),"android",dir],
+          {env:{...process.env,...allowed,...overrides},encoding:"utf8",timeout:5000,windowsHide:true}).status;
+        check(invoke,()=>readFileSync(file,"utf8"));
+      } finally {rmSync(dir,{recursive:true,force:true});}
+    }
+
+    it("preserves edge-to-edge and secure startup with one scoped observer across regeneration",()=>{
+      withActivity(primary,(invoke,result)=>{
+        expect(invoke()).toBe(0);
+        const first=result();
+        expect(invoke()).toBe(0);expect(result()).toBe(first);
+        expect(first.match(/private class NalandaForegroundWindow/g)).toHaveLength(1);
+        expect(first.match(/registerActivityLifecycleCallbacks\(NalandaForegroundWindow/g)).toHaveLength(1);
+        expect(first).toMatch(/enableEdgeToEdge\(\)\s+super\.onCreate\(savedInstanceState\)\s+window\.setFlags\(WindowManager\.LayoutParams\.FLAG_SECURE, WindowManager\.LayoutParams\.FLAG_SECURE\)\s+if \(android\.os\.Build\.VERSION\.SDK_INT == 35 &&\s+\(applicationInfo\.flags and android\.content\.pm\.ApplicationInfo\.FLAG_DEBUGGABLE\) != 0\)/);
+        expect(first).toContain("manager.addAccessibilityServicesStateChangeListener(this)");
+        expect(first).toContain("manager.removeAccessibilityServicesStateChangeListener(this)");
+        expect(first).toContain("decor.removeCallbacks(this)");
+        expect(first).toContain("removeOnWindowFocusChangeListener(this)");
+        expect(first).toContain("onActivityPaused(activity: android.app.Activity) = stop()");
+        expect(first).toContain("activity.unregisterActivityLifecycleCallbacks(this)");
+      });
+    });
+
+    it("supports the empty Tauri activity and publishes only a focused decor metadata event",()=>{
+      withActivity("package com.nalandaps.erp\nclass MainActivity : TauriActivity() {}\n",(invoke,result)=>{
+        expect(invoke()).toBe(0);
+        const kotlin=result();
+        expect(kotlin.match(/super\.onCreate\(/g)).toHaveLength(1);
+        expect(kotlin.match(/manager\.sendAccessibilityEvent\(/g)).toHaveLength(1);
+        const frame=kotlin.slice(kotlin.indexOf("override fun run()"),kotlin.indexOf("private fun stop()"));
+        for(const check of ["!resumed","!decor.isAttachedToWindow","!decor.hasWindowFocus()","!decor.isShown",
+          "decor.windowVisibility != android.view.View.VISIBLE","decor.width <= 0","decor.height <= 0",
+          "decor.display?.displayId != android.view.Display.DEFAULT_DISPLAY","!manager.isEnabled",
+          "AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED","event.setSource(decor)","if (event.windowId < 0) return",
+          "event.packageName = decor.context.packageName","event.className = NalandaForegroundWindow::class.java.name"]){
+          const at=frame.indexOf(check);expect(at,check).toBeGreaterThanOrEqual(0);
+          expect(at,check).toBeLessThan(frame.indexOf("manager.sendAccessibilityEvent(event)"));
+        }
+        expect(kotlin).not.toMatch(/\btext\b|contentDescription|parcelableData|announceForAccessibility|TYPE_ANNOUNCEMENT|requestFocus|sendBroadcast|startService|registerReceiver|postDelayed|Log\.|getEnabledAccessibilityServiceList|getInstalledAccessibilityServiceList|\bdecor\.sendAccessibilityEvent/i);
+      });
+    });
+
+    it("excludes the sender if any hosted no-remote Android boundary is absent",()=>{
+      withActivity(primary,(invoke,result)=>{
+        for(const key of Object.keys(allowed)){
+          expect(invoke({[key]:""}),key).toBe(0);
+          expect(result()).not.toContain("NalandaForegroundWindow");
+          expect(result()).toContain("WindowManager.LayoutParams.FLAG_SECURE");
+        }
+      });
+    });
+
+    it("refuses reuse of a hosted observer in ordinary generation",()=>{
+      withActivity(primary,(invoke,result)=>{
+        expect(invoke()).toBe(0);const first=result();
+        expect(invoke({GITHUB_ACTIONS:"false"})).toBe(1);
+        expect(result()).toBe(first);
+      });
+    });
+
+    it("rejects an unexpected package or duplicate lifecycle binding",()=>{
+      for(const input of [primary.replace("com.nalandaps.erp","fixture.invalid"),primary.replace("enableEdgeToEdge()","super.onCreate(savedInstanceState)")]){
+        withActivity(input,(invoke,result)=>{
+          expect(invoke()).toBe(1);expect(result()).toBe(input);
+        });
+      }
+    });
+  });
+
   it("keeps privacy-safe diagnostics bounded and payload-free", () => {
     const rust = source("apps/nalanda-cross-platform/src-tauri/src/lib.rs");
     expect(rust).toContain("LIMIT 500");

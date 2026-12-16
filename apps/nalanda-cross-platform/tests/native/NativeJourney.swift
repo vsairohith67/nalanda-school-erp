@@ -1,14 +1,48 @@
+import Foundation
 import XCTest
 
 // Real XCUI actions against the existing compiled app. Raw XCResult stays private.
 final class NativeJourney: XCTestCase {
     let app = XCUIApplication(bundleIdentifier: "com.nalandaps.erp")
     let pin = String(Int.random(in: 10000000...99999999))
+    // Only the first issue on the thread of A's Welcome lookup can supply a hint.
+    private let welcomeLock = NSLock()
+    private var welcomeThread: Thread?
+
+    @discardableResult
+    private func exchangeWelcomeThread(_ next: Thread?) -> Thread? {
+        welcomeLock.lock()
+        defer { welcomeLock.unlock() }
+        let previous = welcomeThread
+        welcomeThread = next
+        return previous
+    }
+
+    override func record(_ issue: XCTIssue) {
+        if exchangeWelcomeThread(nil) === Thread.current {
+            switch issue.type {
+            case .assertionFailure: print("NALANDA_NATIVE_A_WELCOME_ISSUE:ASSERTION")
+            case .system: print("NALANDA_NATIVE_A_WELCOME_ISSUE:SYSTEM")
+            case .thrownError: print("NALANDA_NATIVE_A_WELCOME_ISSUE:THROWN_ERROR")
+            case .uncaughtException: print("NALANDA_NATIVE_A_WELCOME_ISSUE:UNCAUGHT_EXCEPTION")
+            default: break
+            }
+        }
+        super.record(issue)
+    }
+
     func text(_ value: String) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: value == "0 items" ? "label == %@" : "label CONTAINS %@", value)).firstMatch
     }
     func require(_ value: String, observeWelcome: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
-        let found = text(value).waitForExistence(timeout: 30)
+        func waitForText() -> Bool {
+            let watch = observeWelcome && value == "Welcome back"
+            if watch { exchangeWelcomeThread(Thread.current) }
+            defer { if watch { exchangeWelcomeThread(nil) } }
+            let found = text(value).waitForExistence(timeout: 30)
+            return found
+        }
+        let found = waitForText()
         if observeWelcome && value == "Welcome back" {
             print(found ? "NALANDA_NATIVE_A_WELCOME_RETURN:FOUND" : "NALANDA_NATIVE_A_WELCOME_RETURN:NOT_FOUND")
         }
